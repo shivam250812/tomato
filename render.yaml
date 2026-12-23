@@ -1,0 +1,28 @@
+# Render blueprint: one web service (API + dispatch worker + sweeper), Postgres, Redis (Key Value).
+services:
+  - type: web
+    name: tomato-dispatch
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase: { name: tomato-db, property: connectionString }
+      - key: REDIS_URL
+        fromService: { type: keyvalue, name: tomato-redis, property: connectionString }
+      - key: EVAL_HOOKS_ENABLED
+        value: "true"
+      - key: PAYMENT_WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ANTHROPIC_API_KEY
+        sync: false
+  - type: keyvalue
+    name: tomato-redis
+    plan: starter
+    ipAllowList: []
+    maxmemoryPolicy: noeviction
+databases:
+  - name: tomato-db
+    plan: basic-256mb

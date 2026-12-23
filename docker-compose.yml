@@ -1,0 +1,21 @@
+# Local stack: API+workers, Postgres, Redis.   docker compose up --build
+services:
+  app:
+    build: .
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@db:5432/tomato
+      REDIS_URL: redis://redis:6379
+      EVAL_HOOKS_ENABLED: "true"
+      PAYMENT_WEBHOOK_SECRET: whsec_aiopen_r2_test
+      JWT_SECRET: change-me-in-production
+      # ANTHROPIC_API_KEY: set to enable the LLM support path (deterministic fallback otherwise)
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_started }
+  db:
+    image: postgres:16
+    environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: tomato }
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres"], interval: 2s, retries: 20 }
+  redis:
+    image: redis:7
