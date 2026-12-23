@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Tomato – live order tracking</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<style>
+  body { font: 15px/1.4 system-ui, sans-serif; margin: 0; display: grid; grid-template-rows: auto 1fr; height: 100vh; }
+  header { padding: 12px 16px; border-bottom: 1px solid #ddd; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  input { padding: 6px 8px; min-width: 280px; }
+  main { display: grid; grid-template-columns: 1fr 340px; min-height: 0; }
+  #map { height: 100%; }
+  aside { border-left: 1px solid #ddd; padding: 12px 16px; overflow: auto; }
+  .big { font-size: 28px; font-weight: 600; }
+  .muted { color: #666; }
+  #log { font: 12px ui-monospace, monospace; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<header>
+  <strong>🍅 Tomato tracking</strong>
+  <input id="order" placeholder="order id" />
+  <input id="token" placeholder="customer token (JWT)" />
+  <button id="go">Track</button>
+</header>
+<main>
+  <div id="map"></div>
+  <aside>
+    <div class="muted">Status</div><div id="status" class="big">–</div>
+    <div class="muted" style="margin-top:12px">ETA</div><div id="eta" class="big">–</div>
+    <div id="phase" class="muted"></div>
+    <div class="muted" style="margin-top:12px">Events</div><div id="log"></div>
+  </aside>
+</main>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+  const q = new URLSearchParams(location.search);
+  const $ = (id) => document.getElementById(id);
+  $('order').value = q.get('order') || '';
+  $('token').value = q.get('token') || '';
+  const map = L.map('map').setView([12.9716, 77.5946], 13);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(map);
+  let rider, es;
+  const log = (t) => ($('log').textContent = `${new Date().toLocaleTimeString()} ${t}\n` + $('log').textContent.slice(0, 4000));
+  const showEta = (e) => {
+    if (!e) return;
+    $('eta').textContent = e.eta_seconds == null ? '–' : `${Math.max(1, Math.round(e.eta_seconds / 60))} min`;
+    $('phase').textContent = `${e.phase}${e.distance_remaining_m != null ? ` · ${(e.distance_remaining_m / 1000).toFixed(2)} km left` : ''}`;
+  };
+  const moveRider = (lat, lng) => {
+    if (!rider) rider = L.circleMarker([lat, lng], { radius: 9, color: '#d33' }).addTo(map).bindTooltip('rider');
+    else rider.setLatLng([lat, lng]);
+  };
+  $('go').onclick = () => {
+    es && es.close();
+    es = new EventSource(`/api/orders/${$('order').value}/track?token=${encodeURIComponent($('token').value)}`);
+    es.addEventListener('snapshot', (m) => {
+      const o = JSON.parse(m.data);
+      $('status').textContent = o.status;
+      L.marker([o.pickup.lat, o.pickup.lng]).addTo(map).bindTooltip('restaurant');
+      L.marker([o.dropoff.lat, o.dropoff.lng]).addTo(map).bindTooltip('you');
+      map.fitBounds([[o.pickup.lat, o.pickup.lng], [o.dropoff.lat, o.dropoff.lng]], { padding: [60, 60] });
+      showEta(o.eta);
+      log('snapshot ' + o.status);
+    });
+    es.addEventListener('status', (m) => { const d = JSON.parse(m.data); $('status').textContent = d.status; showEta(d.eta); log('status ' + d.status + ' / ' + d.dispatch?.state); });
+    es.addEventListener('location', (m) => { const d = JSON.parse(m.data); moveRider(d.lat, d.lng); log(`location ${d.lat.toFixed(5)},${d.lng.toFixed(5)}`); });
+    es.addEventListener('eta', (m) => showEta(JSON.parse(m.data)));
+    es.addEventListener('dispatch', (m) => log('dispatch ' + JSON.parse(m.data).state));
+    es.onerror = () => log('connection lost – retrying');
+  };
+  if ($('order').value && $('token').value) $('go').click();
+</script>
+</body>
+</html>
