@@ -3,7 +3,7 @@ services:
   - type: web
     name: tomato-dispatch
     runtime: docker
-    plan: starter
+    plan: free
     healthCheckPath: /health
     envVars:
       - key: DATABASE_URL
@@ -24,9 +24,9 @@ services:
         sync: false
   - type: keyvalue
     name: tomato-redis
-    plan: starter
+    plan: free
     ipAllowList: []
     maxmemoryPolicy: noeviction
 databases:
   - name: tomato-db
-    plan: basic-256mb
+    plan: free

@@ -209,7 +209,7 @@ Tests (`npm test`, 62 tests against real Postgres + Redis with 2 s offers and 3 
 
 ## Deployment
 
-* **Render:** New → Blueprint → this repo. Uses the `render.yaml` blueprint (web service from the Dockerfile, Postgres, Key Value/Redis). It sets `EVAL_HOOKS_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, and generates `JWT_SECRET` and `ADMIN_PASSWORD`. Add `ANTHROPIC_API_KEY` to enable the LLM path. Then run `BASE_URL=https://<your-url> npm run contract` against it, and turn `EVAL_HOOKS_ENABLED` off once grading is over.
+* **Render:** New → Blueprint → this repo. Uses the `render.yaml` blueprint (web service from the Dockerfile, Postgres, Key Value/Redis). It sets `EVAL_HOOKS_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, and generates `JWT_SECRET` and `ADMIN_PASSWORD`. Add `ANTHROPIC_API_KEY` to enable the LLM path. All three services use Render's free plans: the app sleeps after 15 idle minutes (which also pauses dispatch), so have an uptime monitor open `/health` every 5 minutes, and free Postgres expires after 30 days. Then run `BASE_URL=https://<your-url> npm run contract` against it, and turn `EVAL_HOOKS_ENABLED` off once grading is over.
 * **Anywhere else:** the Docker image + `DATABASE_URL` + `REDIS_URL`. Scale out with `ROLE=api` (stateless, many) and `ROLE=worker` (jobs + sweeper; jobs are claimed with SKIP LOCKED and the sweeper elects a leader with an advisory lock, so several are safe).
 * CI: `.github/workflows/ci.yml` runs typecheck and tests against Postgres + Redis service containers.
 
