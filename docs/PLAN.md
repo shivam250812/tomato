@@ -105,7 +105,7 @@ Capacity: Postgres `SKIP LOCKED` queues comfortably do thousands of jobs/s; we n
   channels → fan-out to local SSE connections. Horizontal scaling works because any instance can publish.
   First event is a `snapshot` (status + last rider location + ETA) so reconnects never miss state.
 * **ETA**: haversine × 1.35 road factor ÷ rider speed (EWMA of observed speed, clamped 8–45 km/h,
-  default 20 km/h), by phase: waiting for rider → max(prep remaining, rider→restaurant) + restaurant→customer → rider→customer.
+  default 20 km/h), by phase: prep remaining + 3 min dispatch buffer + restaurant→customer; then rider→restaurant→customer; then rider→customer. Each adds handover time.
 
 **What breaks**
 1. Payments, the support AI, and ops visibility are not designed yet.
@@ -125,11 +125,11 @@ Capacity: Postgres `SKIP LOCKED` queues comfortably do thousands of jobs/s; we n
   grounded answer if one is found. Without an API key, the same tools drive a deterministic responder.
   **Delay classification** is deterministic rules over the timeline (it must be consistent for ops dashboards):
   `AWAITING_PAYMENT`, `RESTAURANT_SLOW_TO_ACCEPT`, `KITCHEN_PREP_DELAY`, `NO_RIDER_AVAILABLE`,
-  `RIDER_OFFERS_TIMING_OUT`, `RIDER_SLOW_TO_PICKUP`, `RIDER_SLOW_IN_TRANSIT`, `RIDER_OFFLINE`.
+  `RIDER_OFFERS_TIMING_OUT`, `RIDER_DECLINED`, `RIDER_SLOW_TO_PICKUP`, `RIDER_SLOW_IN_TRANSIT`, `RIDER_OFFLINE`.
 * **Bonus**
   * *Batching*: a rider already holding an un-picked order from the same restaurant (≤300 m) whose drop-off is
     within 2.5 km of the new drop-off ranks ahead of nearer riders (distance discount), so 2 orders ride one route.
-  * *Surge*: demand/supply ratio near the restaurant (open orders vs. free riders within 3 km) sets a
+  * *Surge*: demand/supply ratio near the restaurant (open orders vs. online riders within 3 km) sets a
     `surge_multiplier` (1.0–2.0) on the delivery fee and, at 1.5 and above, widens the dispatch radius and doubles the batching bonus.
   * *Rate limiting*: Redis fixed-window per principal and route class, 429 + `Retry-After`.
 * **Invariants endpoint** (`GET /api/admin/invariants`) checks the database for double assignment and

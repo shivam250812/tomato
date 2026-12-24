@@ -6,7 +6,23 @@ One deployable, clear modules, Postgres + Redis. **OpenAPI docs at [`/docs`](htt
 
 * **Plan and the seven design iterations** behind it: [`docs/PLAN.md`](docs/PLAN.md)
 * **Every requirement → where it's implemented → how it's verified:** [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md)
-* **Results** (simulator, 300 orders / 100 riders in 2 minutes): **0 double assignments, 0 over-capacity, 0 server errors**, median READY → first offer **7 ms** (see [Results](#results)).
+* **Results** (simulator, 300 orders / 100 riders in 2 minutes): **0 double assignments, 0 over-capacity, 0 server errors**, median READY → first offer **5 ms** (see [Results](#results)).
+* **Live deployment:** not deployed yet; the URL goes here. Steps are in [Deployment](#deployment).
+
+## Requirements at a glance
+
+| | Requirement | Status | How |
+|---|---|---|---|
+| M1 | Auth, roles, validation, one error format | ✅ | JWT with 4 roles, zod, `{error:{code,message,details},request_id}` |
+| M2 | State machine, idempotent creation | ✅ | transition table under a row lock; unique (customer, key) |
+| M3 | Rider locations, 60 s offline | ✅ | Redis GEO, one round trip per ping; sweeper marks silent riders offline |
+| M4 | Dispatch, 30 s offers, no double assignment, capacity | ✅ | Postgres queue, slot reservation, partial unique indexes, `CHECK` constraint |
+| M5 | Live tracking with ETA | ✅ | SSE: `snapshot`, `status`, `location`, `eta` |
+| M6 | Signed, idempotent payment webhook | ✅ | HMAC over raw bytes, 300 s window, event-id dedupe; accepted only after payment |
+| M7 | AI support, delay reasons for ops | ✅ | Claude with tools + guardrail, template fallback; `GET /api/admin/delays`. The live Claude path needs `ANTHROPIC_API_KEY` and has only been tested with a fake client |
+| G1 | Integration tests for dispatch races | ✅ | `test/dispatch.test.ts`, `test/regressions.test.ts` |
+| G2 | Simulator, 200 orders / 100 moving riders | ✅ | `npm run simulate` (those are the defaults) |
+| Bonus | Batching, surge-aware assignment, rate limiting | ✅ | see [Bonus features](#bonus-features) |
 
 ---
 
@@ -67,8 +83,9 @@ Dispatch never runs inside an HTTP request. `POST /status READY` only inserts a 
 | POST | `/api/riders/:id/offers/:offerId/accept` | that rider | idempotent; late → 409 `OFFER_EXPIRED` |
 | POST | `/api/riders/:id/offers/:offerId/reject` | that rider | moves to the next rider immediately |
 | POST | `/api/payments/webhook` | provider | `X-Signature: t=…,v1=…` |
-| POST | `/api/support/ask` | customer | `{"question", "order_id"?}` |
+| POST | `/api/support/ask` | customer | `{"question", "order_id"?}`; an order id written in the question also works, else the latest active order |
 | POST | `/api/eval/actors` | eval | only when `EVAL_HOOKS_ENABLED=true` |
+| GET | `/health` | anyone | 200, or 503 when Postgres or Redis is down |
 | GET | `/api/admin/invariants` · `/stats` · `/delays` · `/riders` | admin | ops + proof of correctness |
 
 Extras: `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`, `GET /api/orders`, `GET /api/orders/:id/timeline`, `GET /api/orders/:id/delay`, `GET /api/restaurants/:id/menu`, `GET /api/riders/:id`, `GET /api/riders/:id/stream` (SSE offers), `GET /demo/track` (map demo).
@@ -131,7 +148,7 @@ Heartbeat comments every 15 s. Try it in a browser: `/demo/track?order=<id>&toke
 1. READY → a `dispatch` job, inserted transactionally. The worker runs `GEOSEARCH` (nearest online riders, filtered by last-seen ≤ 60 s), then in one transaction:
    * `SELECT … FROM orders WHERE id = $1 FOR UPDATE`, then exit if the order already has a rider or a pending offer (so duplicate jobs are harmless)
    * take the nearest 50 online riders; if all are busy, look at 4× as many until someone is free or the radius is exhausted
-   * rank candidates by distance in radius rings 3 → 6 → 10 km (batching bonus, see below)
+   * rank candidates by distance in radius rings 3 → 6 → 10 km (batching bonus, see below); under surge, one 15 km ring
    * **reserve a slot atomically:** `UPDATE riders SET reserved_count = reserved_count + 1 WHERE id = $1 AND active_count + reserved_count < capacity RETURNING id`. If that fails, try the next candidate.
    * insert the offer (`expires_at = now() + 30 s`) and an `expire_offer` job at `expires_at`.
 2. **Accept:** lock order → offer → rider (one global lock order, so no deadlocks). Check `offer.status = PENDING` and `now() < expires_at` **using the DB clock**, then move the reservation to active and set `orders.rider_id … WHERE rider_id IS NULL`.
@@ -155,7 +172,7 @@ The tests fire 15 concurrent accepts of one offer, plus 120 orders flipped READY
 
 **What happens when a rider accepts after the timeout?** 409 `OFFER_EXPIRED`. Expiry is judged inside the accept transaction against `expires_at` using the database clock, not by whether the timer job has fired. So a late accept fails even if the expiry worker is stalled (there's a test that deletes the expiry job and proves this). In that same transaction the offer becomes EXPIRED, the reserved slot is released, and a dispatch job is queued. Usually the order was already re-offered at the 30 s mark; the rider simply sees it's gone.
 
-**How do location writes scale?** A ping never touches Postgres. It is **one Redis round trip**: a Lua script doing `GEOADD` + `ZADD` last-seen (server clock) + `HSET` position/speed + `SMEMBERS` active orders, which also rejects out-of-order pings. Then it does one pipelined `HGETALL` and a `PUBLISH` per active order (0–2). GEOADD is O(log N). One Redis core does ~100k ops/s, so 5,000 riders × 1 ping/5 s ≈ 1,000 pings/s ≈ 5k ops/s, about 5% of a core. Positions reach Postgres via a **batched flush**: one `INSERT … SELECT unnest(…) ON CONFLICT` every 10 s, into a separate `rider_positions` table so it never contends with dispatch's row locks. Next steps for scale: shard Redis keys by city/zone, put the API behind a load balancer (the pub/sub gateway is already multi-instance), and run `ROLE=api` and `ROLE=worker` separately.
+**How do location writes scale?** A ping never touches Postgres. It is **one Redis round trip**: a Lua script doing `GEOADD` + `ZADD` last-seen (server clock) + `HSET` position/speed + `SMEMBERS` active orders, which also rejects out-of-order pings (client timestamps are compared only with each other, so a phone with a slow clock still works). Then it does one pipelined `HGETALL` and a `PUBLISH` per active order (0–2). GEOADD is O(log N). One Redis core does ~100k ops/s, so 5,000 riders × 1 ping/5 s ≈ 1,000 pings/s ≈ 5k ops/s, about 5% of a core. Positions reach Postgres via a **batched flush**: one `INSERT … SELECT unnest(…) ON CONFLICT` every 10 s, into a separate `rider_positions` table so it never contends with dispatch's row locks. Next steps for scale: shard Redis keys by city/zone, put the API behind a load balancer (the pub/sub gateway is already multi-instance), and run `ROLE=api` and `ROLE=worker` separately.
 
 **Offline detection:** the sweeper reads `ZRANGEBYSCORE riders:seen -inf now-60s`. An atomic Lua check-and-`ZREM` is the claim (a ping that lands at the same moment wins). It removes the rider from GEO, expires their pending offers immediately with reason `RIDER_OFFLINE`, and re-dispatches those orders. Dispatch also filters stale riders inline, so a silent rider is never offered anything even before the sweeper runs.
 
@@ -171,7 +188,7 @@ The tests fire 15 concurrent accepts of one offer, plus 120 orders flipped READY
 
 * **Batching:** a rider already holding an un-picked order from the same pickup (≤ 300 m) whose drop-off is within 2.5 km of the new one gets a 1.5 km distance bonus. They're offered the second order ahead of a slightly nearer idle rider. Offers carry `batched: true`. Tested.
 * **Surge-aware:** at order creation, demand (open unassigned orders within 3 km) ÷ supply (online riders within 3 km) sets a `surge_multiplier` (1.0–2.0, in 0.25 steps) on the delivery fee. At ≥ 1.5 dispatch searches 1.5× beyond the normal maximum radius (10 → 15 km) and doubles the batching bonus, so fewer riders cover more orders.
-* **Rate limiting:** Redis fixed window per principal (falling back to IP) and route class: API 1200/min, location 600/min, support 30/min, auth 60/min, plus 10 login attempts/min per account. Exceeding it returns `429 RATE_LIMITED` with `Retry-After`. Webhooks, SSE and eval hooks are exempt.
+* **Rate limiting:** Redis fixed window per principal (falling back to IP) and route class: API 1200/min, location 600/min, support 30/min, auth 60/min, plus 10 login attempts/min per account. Exceeding a limit returns `429 RATE_LIMITED` (route limits add `Retry-After`). Webhooks, SSE and eval hooks are exempt.
 
 ## Results
 
@@ -179,20 +196,20 @@ Simulator (`npm run simulate`, real HTTP against a running server). Riders move,
 
 ```
 ORDERS=300 RIDERS=100 ORDER_WINDOW_S=120 → PASS
-placed 300 · paid 300 · delivered 300 · 58k requests · 18.6k pings · 0 × 5xx
-offers 346 (27 expired, 19 rejected) · client-observed double assignments: 0
+placed 300 · paid 300 · delivered 300 · 55k requests · 17.5k pings · 0 × 5xx
+offers 357 (40 expired, 17 rejected) · client-observed double assignments: 0 · most orders held by one rider: 2
 server invariants: multiple_accepted 0 · multiple_pending 0 · rider_mismatch 0 · over_capacity 0 · counter_drift 0
-READY → first offer: p50 0.007 s (p95 28 s = waiting for a rider to free up: 300 orders vs 200 slots)
-READY → assigned:    p50 2.7 s   (includes simulated rider reaction time 0.2–3 s)
+READY → first offer: p50 0.005 s, p95 2.1 s
+READY → assigned:    p50 2.5 s,   p95 32.8 s   (includes simulated reaction time of 0.2–3 s; an ignored offer costs its full 30 s)
 ```
 
 Contract check (`npm run contract`, black-box over HTTP with production timeouts): **33/33 pass**, including the real 30 s offer timeout. A rider that stops pinging shows `online: true` at 55 s and `false` at 64 s.
 
-Tests (`npm test`, 62 tests against real Postgres + Redis with 2 s offers and 3 s offline window): auth/roles/errors, every illegal transition, 20 concurrent same-key orders → 1 order, forged/tampered/stale/future/duplicate webhooks, nearest-rider choice, timeout → next rider, late accept, reject → next rider, capacity 1 with 3 orders, offline rider, batching, 15 concurrent accepts of one offer, the 120-order/40-rider race, SSE events with a shrinking ETA, grounded support answers, and the guardrail catching a hallucinated "delivered".
+Tests (`npm test`, 62 tests against real Postgres + Redis with 2 s offers and 3 s offline window): auth/roles/errors, every illegal transition, 20 concurrent same-key orders → 1 order, forged/tampered/stale/future/duplicate webhooks, nearest-rider choice, timeout → next rider, late accept, reject → next rider, capacity 1 with 3 orders, offline rider, batching, 15 concurrent accepts of one offer, the 120-order/40-rider race, SSE events with a shrinking ETA, grounded support answers, the guardrail catching a hallucinated "delivered", free riders found when the nearest 50 are busy, surge radius, menu pricing, login limits, recovery after losing every Postgres connection, and prompt shutdown with a tracker connected.
 
 ## Deployment
 
-* **Render:** `render.yaml` blueprint (web service from the Dockerfile, Postgres, Key Value/Redis). It sets `EVAL_HOOKS_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, and generates `JWT_SECRET` and `ADMIN_PASSWORD`. Add `ANTHROPIC_API_KEY` to enable the LLM path.
+* **Render:** New → Blueprint → this repo. Uses the `render.yaml` blueprint (web service from the Dockerfile, Postgres, Key Value/Redis). It sets `EVAL_HOOKS_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, and generates `JWT_SECRET` and `ADMIN_PASSWORD`. Add `ANTHROPIC_API_KEY` to enable the LLM path. Then run `BASE_URL=https://<your-url> npm run contract` against it, and turn `EVAL_HOOKS_ENABLED` off once grading is over.
 * **Anywhere else:** the Docker image + `DATABASE_URL` + `REDIS_URL`. Scale out with `ROLE=api` (stateless, many) and `ROLE=worker` (jobs + sweeper; jobs are claimed with SKIP LOCKED and the sweeper elects a leader with an advisory lock, so several are safe).
 * CI: `.github/workflows/ci.yml` runs typecheck and tests against Postgres + Redis service containers.
 
@@ -209,8 +226,11 @@ Tests (`npm test`, 62 tests against real Postgres + Redis with 2 s offers and 3 
 | `OFFER_TTL_SECONDS` | 30 | |
 | `RIDER_OFFLINE_SECONDS` | 60 | |
 | `DISPATCH_RADII_KM` | `3,6,10` | search rings |
+| `DISPATCH_CANDIDATES` | 50 | nearest riders tried first; widens 4× while all are busy |
+| `SURGE_THRESHOLD`, `SURGE_RADIUS_FACTOR`, `SURGE_BATCH_FACTOR` | 1.5, 1.5, 2 | surge-aware assignment |
+| `RATE_LIMIT_LOGIN_PER_MIN` | 10 | login attempts per account |
 | `ANTHROPIC_API_KEY`, `SUPPORT_MODEL` | unset, `claude-opus-5-5` | LLM support path |
-| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | | seeds an admin login |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | | seeds an admin login; the only way to get an admin token |
 | `RATE_LIMIT_ENABLED` | `true` | |
 | `AUTO_ACCEPT_ON_PAYMENT` | `true` | payment moves PLACED → ACCEPTED |
 | `WEBHOOK_DUPLICATE_STATUS` | `409` | status for a replayed event id |
@@ -220,4 +240,5 @@ Tests (`npm test`, 62 tests against real Postgres + Redis with 2 s offers and 3 
 * **Sequential offers** (one rider at a time, 30 s each), as the brief asks. Broadcasting to the top N would cut assignment time, but rider UX gets worse.
 * **ETA** uses straight-line distance × road factor; a routing engine (OSRM/Valhalla) would plug into `travelSeconds()`.
 * **Postgres job queue** instead of BullMQ: one less moving part, and transactional enqueue removes the lost-job window. At ~10 jobs/s it's nowhere near its limits; beyond a few thousand/s, move to a dedicated broker with an outbox.
+* **A rider who goes silent after accepting** keeps the order: tracking and ops show `RIDER_OFFLINE`, and an admin can cancel it. Automatic reassignment before pickup is the next step.
 * **Refunds** are only flagged (`REFUND_PENDING`); the mock provider has no refund API.
