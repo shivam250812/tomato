@@ -5,6 +5,7 @@ import type { Deps } from '../../deps.ts';
 import type { Principal } from '../../lib/auth.ts';
 import { config } from '../../config.ts';
 import { errors } from '../../lib/errors.ts';
+import { runGemini } from './gemini.ts';
 import { supportTools, type SupportTools } from './tools.ts';
 import type { DelayClassification } from './delay.ts';
 
@@ -12,13 +13,13 @@ import type { DelayClassification } from './delay.ts';
  * POST /api/support/ask
  *
  * Grounding strategy:
- *   1. Claude only sees order data through tools (get_order, get_rider_eta, get_order_timeline,
+ *   1. The model (Gemini or Claude) only sees order data through tools (get_order, get_rider_eta, get_order_timeline,
  *      classify_delay, list_my_orders). Tools enforce ownership from the JWT.
  *   2. The system prompt forbids stating anything not returned by a tool.
  *   3. A guardrail scans the final answer for status claims that contradict the database
  *      (e.g. "delivered" while the order is PICKED_UP). If found, or if no order tool was
  *      called, the deterministic, template-based answer is returned instead.
- *   4. Without an API key (or on any LLM error/refusal) the same tools drive a deterministic
+ *   4. Without an API key (or on any LLM error, rate limit or refusal) the same tools drive a deterministic
  *      responder, so the endpoint always answers from real data.
  */
 
@@ -143,6 +144,12 @@ export function contradictedClaims(answer: string, actual: string): string[] {
   return bad;
 }
 
+/** JSON Schema limited to the keywords Gemini documents for function parameters. */
+function plainSchema(schema: z.ZodObject): object {
+  const { type, properties, required } = z.toJSONSchema(schema);
+  return { type, properties, required };
+}
+
 /** Explicit id, else the order named in the question (full id, or the 8-character one our answers use), else the latest active one. */
 async function resolveOrderId(tools: SupportTools, question: string, given?: string): Promise<string> {
   if (given) return given;
@@ -182,50 +189,63 @@ export async function askSupport(deps: Deps, p: Principal, input: AskInput, clie
     grounding: { tool_calls: [...llmTrace, ...trace], note: why },
   });
 
-  const llm = client === undefined ? (config.ai.enabled ? new Anthropic() : null) : client;
-  if (!llm) return fallback('LLM not configured; answer generated from tool results by templates');
+  const provider = client ? 'claude' : client === undefined ? config.ai.provider : null;
+  if (!provider) return fallback('LLM not configured; answer generated from tool results by templates');
 
   const llmTrace: ToolCall[] = [];
-  const wrap = <T>(name: string, input: unknown, fn: () => Promise<T>) => {
-    llmTrace.push({ name, input });
-    return fn().then((r) => JSON.stringify(r));
-  };
   const orderIdSchema = z.object({ order_id: z.string().describe('The order id (uuid)') });
-  const tl = [
-    betaZodTool({ name: 'list_my_orders', description: "List the customer's 10 most recent orders with status.", inputSchema: z.object({}), run: () => wrap('list_my_orders', {}, () => tools.list_my_orders()) }),
-    betaZodTool({ name: 'get_order', description: 'Get an order: status, payment, items, promised time, timestamps.', inputSchema: orderIdSchema, run: (i) => wrap('get_order', i, () => tools.get_order(i.order_id)) }),
-    betaZodTool({ name: 'get_rider_eta', description: "Get the rider's live location (if assigned) and the current ETA for an order.", inputSchema: orderIdSchema, run: (i) => wrap('get_rider_eta', i, () => tools.get_rider_eta(i.order_id)) }),
-    betaZodTool({ name: 'get_order_timeline', description: 'Get the timeline of events for an order (placed, paid, accepted, ready, offers, assignment, pickup...).', inputSchema: orderIdSchema, run: (i) => wrap('get_order_timeline', i, () => tools.get_order_timeline(i.order_id)) }),
-    betaZodTool({ name: 'classify_delay', description: 'Determine whether an order is late and why (machine-classified delay reasons).', inputSchema: orderIdSchema, run: (i) => wrap('classify_delay', i, () => tools.classify_delay(i.order_id)) }),
+  const tool = <S extends z.ZodObject>(name: string, description: string, inputSchema: S, fn: (input: z.output<S>) => Promise<unknown>) => ({
+    name,
+    description,
+    inputSchema,
+    run: async (input: z.output<S>) => {
+      llmTrace.push({ name, input });
+      return JSON.stringify(await fn(input));
+    },
+  });
+  const toolset = [
+    tool('list_my_orders', "List the customer's 10 most recent orders with status.", z.object({}), () => tools.list_my_orders()),
+    tool('get_order', 'Get an order: status, payment, items, promised time, timestamps.', orderIdSchema, (i) => tools.get_order(i.order_id)),
+    tool('get_rider_eta', "Get the rider's live location (if assigned) and the current ETA for an order.", orderIdSchema, (i) => tools.get_rider_eta(i.order_id)),
+    tool('get_order_timeline', 'Get the timeline of events for an order (placed, paid, accepted, ready, offers, assignment, pickup...).', orderIdSchema, (i) => tools.get_order_timeline(i.order_id)),
+    tool('classify_delay', 'Determine whether an order is late and why (machine-classified delay reasons).', orderIdSchema, (i) => tools.classify_delay(i.order_id)),
   ];
+  const user = `Current time: ${new Date().toISOString()}\nOrder id: ${orderId}\n\nCustomer question: ${input.question}`;
 
   try {
-    const final = await llm.beta.messages.toolRunner({
-      model: config.ai.model,
-      max_tokens: 4000,
-      max_iterations: 6,
-      system: SYSTEM,
-      output_config: { effort: 'low' },
-      betas: ['server-side-fallback-2026-07-01'],
-      fallbacks: 'default',
-      tools: tl,
-      messages: [
-        {
-          role: 'user',
-          content: `Current time: ${new Date().toISOString()}\nOrder id: ${orderId}\n\nCustomer question: ${input.question}`,
-        },
-      ],
-    });
-    if (final.stop_reason === 'refusal') return fallback('model declined; deterministic answer used', llmTrace);
-    const text = final.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join(' ').trim();
+    let text: string;
+    let model: string;
+    if (provider === 'gemini') {
+      ({ text, model } = await runGemini({
+        system: SYSTEM,
+        user,
+        tools: toolset.map((t) => ({ name: t.name, description: t.description, parameters: plainSchema(t.inputSchema), run: async (args) => t.run(t.inputSchema.parse(args) as any) })),
+      }));
+    } else {
+      const final = await (client ?? new Anthropic()).beta.messages.toolRunner({
+        model: config.ai.model,
+        max_tokens: 4000,
+        max_iterations: 6,
+        system: SYSTEM,
+        output_config: { effort: 'low' },
+        betas: ['server-side-fallback-2026-07-01'],
+        fallbacks: 'default',
+        tools: toolset.map((t) => betaZodTool({ ...t, run: (i) => t.run(i as any) })),
+        messages: [{ role: 'user', content: user }],
+      });
+      if (final.stop_reason === 'refusal') return fallback('model declined; deterministic answer used', llmTrace);
+      text = final.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join(' ').trim();
+      model = final.model;
+    }
     const calledOrderTool = llmTrace.some((c) => c.name === 'get_order' || c.name === 'get_rider_eta');
     if (!text || !calledOrderTool) return fallback('model answer was not grounded in a tool call; deterministic answer used', llmTrace);
     const bad = contradictedClaims(text, order.status);
     if (bad.length) {
       return { ...fallback(`guardrail: answer claimed status ${bad.join(', ')} but the order is ${order.status}`, llmTrace), guardrail_triggered: true };
     }
-    return { ...base, answer: text, mode: 'llm' as const, model: final.model, grounding: { tool_calls: llmTrace } };
+    return { ...base, answer: text, mode: 'llm' as const, model, grounding: { tool_calls: llmTrace } };
   } catch (e: any) {
+    console.error(`[support] ${provider} failed: ${e?.status ?? ''} ${e?.message}`);
     return fallback(`LLM unavailable (${e?.status ?? e?.name ?? 'error'}); deterministic answer used`, llmTrace);
   }
 }

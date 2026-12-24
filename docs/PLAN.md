@@ -119,7 +119,7 @@ Capacity: Postgres `SKIP LOCKED` queues comfortably do thousands of jobs/s; we n
   `409 WEBHOOK_REPLAYED` with no side effects. The amount must equal the order total. The order moves PLACED → ACCEPTED only when payment succeeds.
 * **Idempotent order creation**: `UNIQUE (customer_id, idempotency_key)` + `INSERT … ON CONFLICT DO NOTHING`;
   the loser of a race re-reads the winner. The same key with a different body gives 422 `IDEMPOTENCY_KEY_REUSED`.
-* **AI support** (`POST /api/support/ask`): Claude with tools (`get_order`, `get_rider_eta`, `get_order_timeline`,
+* **AI support** (`POST /api/support/ask`): Gemini or Claude with tools (`get_order`, `get_rider_eta`, `get_order_timeline`,
   `classify_delay`, `list_my_orders`). Ownership is enforced inside the tools from the JWT, never from model input.
   A guardrail scans the answer for status claims that contradict the database and falls back to a deterministic
   grounded answer if one is found. Without an API key, the same tools drive a deterministic responder.

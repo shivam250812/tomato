@@ -51,8 +51,8 @@ Every line of the brief → where it is implemented → how it is verified.
 | M6 | Replay protection | 300 s timestamp window + event-id dedupe → 409 | T, C, S |
 | M6 | Idempotent processing | event-id PK inserted in the same transaction as the order update | T: 5 parallel replays → 1 effect |
 | M6 | Only accept the order after payment succeeds | payment moves PLACED → ACCEPTED; manual accept before payment → 409 `PAYMENT_REQUIRED` | T, C |
-| M7 | `POST /api/support/ask` for "where is my order?" / "why is it late?" | Claude tool runner + tools in `support/` | T: every order stage, C |
-| M7 | Grounded through tool calls, never inventing a status | tools bound to the JWT; guardrail; deterministic fallback; answers about the order named in the question | T: hallucinated "delivered" is caught (fake LLM client; the real API needs `ANTHROPIC_API_KEY`) |
+| M7 | `POST /api/support/ask` for "where is my order?" / "why is it late?" | Gemini or Claude with tools in `support/` | T: every order stage, C |
+| M7 | Grounded through tool calls, never inventing a status | tools bound to the JWT; guardrail; deterministic fallback; answers about the order named in the question | T: hallucinated "delivered" is caught (faked LLM replies; a real model needs `GEMINI_API_KEY` or `ANTHROPIC_API_KEY`) |
 | M7 | Classify delay reasons for ops | `support/delay.ts`, `GET /api/admin/delays` | T: unit tests + NO_RIDER_AVAILABLE end to end |
 
 ## Good to have and bonus
@@ -69,7 +69,7 @@ Every line of the brief → where it is implemented → how it is verified.
 
 | | |
 |---|---|
-| Tests | 62 integration/unit tests on real Postgres + Redis; CI workflow |
+| Tests | 65 integration/unit tests on real Postgres + Redis; CI workflow |
 | Deployment | Dockerfile, docker-compose, `render.yaml`; live at https://tomato-dispatch-pzmo.onrender.com (contract check 33/33) |
 | Resilience | survives losing Postgres connections, drains with SSE streams open, `/health` returns 503 when a store is down |
 | Docs | README, `docs/PLAN.md`, this file, OpenAPI at `/docs` |
@@ -86,7 +86,7 @@ Every line of the brief → where it is implemented → how it is verified.
 | Realtime tracking and ETA | 15 | M5 rows |
 | Payment webhook | 10 | M6 rows: forged, tampered, stale and replayed events are all rejected |
 | AI support | 10 | M7 rows |
-| Engineering | 10 | 62 tests, CI, Docker, docs, live deployment |
+| Engineering | 10 | 65 tests, CI, Docker, docs, live deployment |
 | Bonus | +30 | batching, surge-aware assignment, rate limiting; all three checked on the live site |
 
 Walkthrough questions (double assignment, late accept, scaling location writes) are answered in the README under "Walkthrough answers".

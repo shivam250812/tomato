@@ -19,7 +19,7 @@ One deployable, clear modules, Postgres + Redis. **Live: https://tomato-dispatch
 | M4 | Dispatch, 30 s offers, no double assignment, capacity | ✅ | Postgres queue, slot reservation, partial unique indexes, `CHECK` constraint |
 | M5 | Live tracking with ETA | ✅ | SSE: `snapshot`, `status`, `location`, `eta` |
 | M6 | Signed, idempotent payment webhook | ✅ | HMAC over raw bytes, 300 s window, event-id dedupe; accepted only after payment |
-| M7 | AI support, delay reasons for ops | ✅ | Claude with tools + guardrail, template fallback; `GET /api/admin/delays`. The live Claude path needs `ANTHROPIC_API_KEY` and has only been tested with a fake client |
+| M7 | AI support, delay reasons for ops | ✅ | Gemini or Claude with tools + guardrail, template fallback; `GET /api/admin/delays`. Needs `GEMINI_API_KEY` (free tier) or `ANTHROPIC_API_KEY`; the LLM path has so far only been tested with faked replies |
 | G1 | Integration tests for dispatch races | ✅ | `test/dispatch.test.ts`, `test/regressions.test.ts` |
 | G2 | Simulator, 200 orders / 100 moving riders | ✅ | `npm run simulate` (those are the defaults) |
 | Bonus | Batching, surge-aware assignment, rate limiting | ✅ | see [Bonus features](#bonus-features) |
@@ -36,7 +36,7 @@ docker compose up --build                      # http://localhost:3000/docs
 npm ci
 EVAL_HOOKS_ENABLED=true DATABASE_URL=postgres://postgres@localhost:5432/tomato npm start
 
-npm test                                       # 62 tests, needs Postgres + Redis (see test/env.ts)
+npm test                                       # 65 tests, needs Postgres + Redis (see test/env.ts)
 ORDERS=300 RIDERS=100 ORDER_WINDOW_S=120 npm run simulate   # load + race simulator (set ADMIN_PASSWORD on server and simulator to also check server invariants)
 BASE_URL=http://localhost:3000 npm run contract   # 33 black-box checks of the brief's contract (real 30 s timeout)
 ```
@@ -66,7 +66,7 @@ Node ≥ 22.18 runs the TypeScript sources directly (type stripping), so there's
 | Job queue | `src/modules/jobs` | transactional Postgres queue, worker pool, sweeper |
 | Location ingest | `src/modules/riders` | Redis-only ping hot path, batched Postgres flush |
 | Realtime gateway | `src/modules/tracking` | Redis pub/sub fan-out, SSE, ETA model |
-| AI support | `src/modules/support` | Claude + tools, guardrail, delay classifier |
+| AI support | `src/modules/support` | Gemini or Claude + tools, guardrail, delay classifier |
 
 Dispatch never runs inside an HTTP request. `POST /status READY` only inserts a `dispatch` job in the same transaction as the status change; a worker does the rest.
 
@@ -178,9 +178,9 @@ The tests fire 15 concurrent accepts of one offer, plus 120 orders flipped READY
 
 ## AI support (`POST /api/support/ask`)
 
-* Claude (`claude-opus-5-5`, low effort, server-side refusal fallback) through the SDK tool runner, with tools `get_order`, `get_rider_eta`, `get_order_timeline`, `classify_delay`, `list_my_orders`. **Authorization is bound from the JWT inside the tools**; the model's arguments can't reach another customer's order.
+* Gemini (`gemini-helium`, low thinking, Interactions API with `store: false`) when `GEMINI_API_KEY` is set, else Claude (`claude-opus-5-5`, low effort, SDK tool runner) when `ANTHROPIC_API_KEY` is set. Both use the same tools: `get_order`, `get_rider_eta`, `get_order_timeline`, `classify_delay`, `list_my_orders`. **Authorization is bound from the JWT inside the tools**; the model's arguments can't reach another customer's order.
 * The system prompt allows only facts returned by tools. A **guardrail** scans the answer for status claims the order hasn't reached (e.g. "delivered" while `PICKED_UP`) or answers made without a tool call, and falls back to the deterministic answer when it finds one.
-* With no `ANTHROPIC_API_KEY` (or on refusal/error), the same tools drive a deterministic template responder. The endpoint always answers from real data, and tests cover both paths (the LLM path uses an injected fake client).
+* With no API key (or on a refusal, error, rate limit or 25 s Gemini timeout), the same tools drive a deterministic template responder. The endpoint always answers from real data, and tests cover both paths (LLM replies are faked).
 * Response: `{answer, order_id, status, intent, eta, delay, mode: "llm"|"deterministic", grounding: {tool_calls}}`.
 * **Delay classification for ops** (`GET /api/admin/delays`, `GET /api/orders/:id/delay`) is deterministic: each life stage has an expected duration, and the largest overrun is the primary reason. Codes: `AWAITING_PAYMENT`, `RESTAURANT_SLOW_TO_ACCEPT`, `KITCHEN_PREP_DELAY`, `NO_RIDER_AVAILABLE`, `RIDER_OFFERS_TIMING_OUT`, `RIDER_DECLINED`, `RIDER_SLOW_TO_PICKUP`, `RIDER_SLOW_IN_TRANSIT`, `RIDER_OFFLINE`. An ops dashboard needs the same input to always give the same label.
 
@@ -212,13 +212,13 @@ Run against https://tomato-dispatch-pzmo.onrender.com on Render's free plan (0.1
 * **Contract check:** 33/33, including the real 30 s offer timeout.
 * **Load:** 300 orders in 2 minutes with 100 riders, `PING_MS=5000`: 0 double assignments, no rider above capacity 2, 0 × 5xx in 33k requests. READY → assigned: p50 10.8 s, p95 42.5 s (2.5 s and 32.8 s locally; the difference is mostly the smaller CPU and network distance).
 * **Also checked live:** every illegal transition, cancellation rules, 20 concurrent same-key creates, tampered and parallel-replayed webhooks, capacity, offline after 60 s, batching, surge radius, support rate limit, and an ETA that shrinks as the rider moves.
-* Support currently runs in `deterministic` mode there (no `ANTHROPIC_API_KEY` set).
+* Support currently runs in `deterministic` mode there (no LLM key set).
 
-Tests (`npm test`, 62 tests against real Postgres + Redis with 2 s offers and 3 s offline window): auth/roles/errors, every illegal transition, 20 concurrent same-key orders → 1 order, forged/tampered/stale/future/duplicate webhooks, nearest-rider choice, timeout → next rider, late accept, reject → next rider, capacity 1 with 3 orders, offline rider, batching, 15 concurrent accepts of one offer, the 120-order/40-rider race, SSE events with a shrinking ETA, grounded support answers, the guardrail catching a hallucinated "delivered", free riders found when the nearest 50 are busy, surge radius, menu pricing, login limits, recovery after losing every Postgres connection, and prompt shutdown with a tracker connected.
+Tests (`npm test`, 65 tests against real Postgres + Redis with 2 s offers and 3 s offline window): auth/roles/errors, every illegal transition, 20 concurrent same-key orders → 1 order, forged/tampered/stale/future/duplicate webhooks, nearest-rider choice, timeout → next rider, late accept, reject → next rider, capacity 1 with 3 orders, offline rider, batching, 15 concurrent accepts of one offer, the 120-order/40-rider race, SSE events with a shrinking ETA, grounded support answers, the guardrail catching a hallucinated "delivered", free riders found when the nearest 50 are busy, surge radius, menu pricing, login limits, recovery after losing every Postgres connection, and prompt shutdown with a tracker connected.
 
 ## Deployment
 
-* **Render:** New → Blueprint → this repo. Uses the `render.yaml` blueprint (web service from the Dockerfile, Postgres, Key Value/Redis). It sets `EVAL_HOOKS_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, and generates `JWT_SECRET` and `ADMIN_PASSWORD`. Add `ANTHROPIC_API_KEY` to enable the LLM path. All three services use Render's free plans: the app sleeps after 15 idle minutes (which also pauses dispatch), so have an uptime monitor open `/health` every 5 minutes, and free Postgres expires after 30 days. Then run `BASE_URL=https://tomato-dispatch-pzmo.onrender.com npm run contract` against it, and turn `EVAL_HOOKS_ENABLED` off once grading is over.
+* **Render:** New → Blueprint → this repo. Uses the `render.yaml` blueprint (web service from the Dockerfile, Postgres, Key Value/Redis). It sets `EVAL_HOOKS_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, and generates `JWT_SECRET` and `ADMIN_PASSWORD`. Add `GEMINI_API_KEY` (free tier) or `ANTHROPIC_API_KEY` to enable the LLM path. All three services use Render's free plans: the app sleeps after 15 idle minutes (which also pauses dispatch), so have an uptime monitor open `/health` every 5 minutes, and free Postgres expires after 30 days. Then run `BASE_URL=https://tomato-dispatch-pzmo.onrender.com npm run contract` against it, and turn `EVAL_HOOKS_ENABLED` off once grading is over.
 * **Anywhere else:** the Docker image + `DATABASE_URL` + `REDIS_URL`. Scale out with `ROLE=api` (stateless, many) and `ROLE=worker` (jobs + sweeper; jobs are claimed with SKIP LOCKED and the sweeper elects a leader with an advisory lock, so several are safe).
 * CI: `.github/workflows/ci.yml` runs typecheck and tests against Postgres + Redis service containers.
 
@@ -238,7 +238,8 @@ Tests (`npm test`, 62 tests against real Postgres + Redis with 2 s offers and 3 
 | `DISPATCH_CANDIDATES` | 50 | nearest riders tried first; widens 4× while all are busy |
 | `SURGE_THRESHOLD`, `SURGE_RADIUS_FACTOR`, `SURGE_BATCH_FACTOR` | 1.5, 1.5, 2 | surge-aware assignment |
 | `RATE_LIMIT_LOGIN_PER_MIN` | 10 | login attempts per account |
-| `ANTHROPIC_API_KEY`, `SUPPORT_MODEL` | unset, `claude-opus-5-5` | LLM support path |
+| `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` | unset | LLM support path; Gemini is used if both are set |
+| `SUPPORT_MODEL` | `gemini-helium` / `claude-opus-5-5` | default depends on the provider |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | | seeds an admin login; the only way to get an admin token |
 | `RATE_LIMIT_ENABLED` | `true` | |
 | `AUTO_ACCEPT_ON_PAYMENT` | `true` | payment moves PLACED → ACCEPTED |

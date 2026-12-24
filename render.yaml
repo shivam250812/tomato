@@ -20,6 +20,9 @@ services:
         generateValue: true
       - key: TRUST_PROXY_HOPS
         value: "1"
+      # Optional: set ONE to answer support questions with an LLM (GEMINI_API_KEY has a free tier)
+      - key: GEMINI_API_KEY
+        sync: false
       - key: ANTHROPIC_API_KEY
         sync: false
   - type: keyvalue

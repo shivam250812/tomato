@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { config } from '../src/config.ts';
 import { actors, placeOrder, pay, readyOrder, setStatus, setup, waitForOffer, type Actors, type Ctx } from './helpers.ts';
 import { askSupport, contradictedClaims, detectIntent } from '../src/modules/support/agent.ts';
 import { classifyDelay } from '../src/modules/support/delay.ts';
@@ -120,6 +121,68 @@ describe('AI support: grounded answers', () => {
       beta: { messages: { toolRunner: async () => ({ stop_reason: 'end_turn', content: [{ type: 'text', text: 'It is on the way!' }] }) } },
     } as any)) as any;
     expect(ungrounded.mode).toBe('deterministic');
+  });
+});
+
+describe('Gemini', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    config.ai.provider = null;
+  });
+
+  /** Fake Interactions API: replies with each response in turn and records the requests. */
+  const mockGemini = (...replies: Array<{ status?: number; steps?: object[] }>) => {
+    config.ai.provider = 'gemini';
+    config.ai.geminiApiKey = 'test-key';
+    const requests: any[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      requests.push({ url: String(url), headers: init!.headers, body: JSON.parse(String(init!.body)) });
+      const r = replies[Math.min(requests.length, replies.length) - 1];
+      return new Response(JSON.stringify({ steps: r.steps ?? [] }), { status: r.status ?? 200 });
+    });
+    return requests;
+  };
+  const say = (text: string) => ({ steps: [{ type: 'model_output', content: [{ type: 'text', text }] }] });
+  const lookUp = (order_id: string) => ({
+    steps: [{ type: 'thought', signature: 'sig-1' }, { type: 'function_call', id: 'c1', name: 'get_order', arguments: { order_id } }],
+  });
+
+  it('runs tool calls on real data and returns the model answer', async () => {
+    const o = await placeOrder(ctx, a.customers[0], a.restaurants[0]);
+    const requests = mockGemini(lookUp(o.id), say('Your order is placed and waiting for payment.'));
+    const r = await ask(a.customers[0].token, 'Where is my order?', o.id);
+    expect(r.body).toMatchObject({ mode: 'llm', status: 'PLACED', answer: 'Your order is placed and waiting for payment.' });
+    expect(r.body.grounding.tool_calls).toEqual([{ name: 'get_order', input: { order_id: o.id } }]);
+    expect(requests[0].headers['x-goog-api-key']).toBe('test-key');
+    expect(requests[0].body.store).toBe(false);
+    const [, thought, call, result] = requests[1].body.input;
+    expect([thought, call]).toEqual(lookUp(o.id).steps); // echoed back unchanged
+    expect(result).toMatchObject({ type: 'function_result', call_id: 'c1', name: 'get_order' });
+    expect(JSON.parse(result.result[0].text)).toMatchObject({ order_id: o.id, status: 'PLACED' });
+  });
+
+  it("does not let the model read another customer's order", async () => {
+    const mine = await placeOrder(ctx, a.customers[0], a.restaurants[0]);
+    const theirs = await placeOrder(ctx, a.customers[1], a.restaurants[0]);
+    const requests = mockGemini(lookUp(theirs.id), say('I could not find that order.'));
+    await ask(a.customers[0].token, 'Where is my order?', mine.id);
+    expect(JSON.parse(requests[1].body.input.at(-1).result[0].text)).toEqual({ error: 'order not found' });
+  });
+
+  it('falls back to the grounded template on an invented status, a rate limit or an endless tool loop', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const o = await placeOrder(ctx, a.customers[0], a.restaurants[0]);
+    const run = async (...replies: Parameters<typeof mockGemini>) => {
+      vi.mocked(globalThis.fetch).mockRestore?.();
+      mockGemini(...replies);
+      return (await ask(a.customers[0].token, 'Where is my order?', o.id)).body;
+    };
+    const lie = await run(lookUp(o.id), say('Your order has been delivered!'));
+    expect(lie).toMatchObject({ mode: 'deterministic', guardrail_triggered: true, status: 'PLACED' });
+    for (const r of [await run({ status: 429 }), await run(lookUp(o.id))]) {
+      expect(r).toMatchObject({ mode: 'deterministic', status: 'PLACED' });
+      expect(r.answer).toMatch(/payment/i);
+    }
   });
 });
 

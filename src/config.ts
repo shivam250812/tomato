@@ -17,6 +17,21 @@ function bool(name: string, def: boolean): boolean {
   return ['1', 'true', 'yes', 'on'].includes(v.toLowerCase());
 }
 
+/** Hosting dashboards may insist on a value for an unused key, so "none" counts as unset. */
+function secret(name: string): string {
+  const v = (env[name] ?? '').trim();
+  return v.toLowerCase() === 'none' ? '' : v;
+}
+
+/** LLM behind /api/support/ask. Gemini wins when both keys are set; null = template answers. */
+const aiProvider: 'gemini' | 'claude' | null = !bool('SUPPORT_LLM_ENABLED', true)
+  ? null
+  : secret('GEMINI_API_KEY')
+    ? 'gemini'
+    : secret('ANTHROPIC_API_KEY') || secret('ANTHROPIC_AUTH_TOKEN')
+      ? 'claude'
+      : null;
+
 /** A published default secret would let anyone mint admin tokens, so production must set its own. */
 function jwtSecret(): string {
   if (env.JWT_SECRET) return env.JWT_SECRET;
@@ -91,8 +106,9 @@ export const config = {
     supportPerMinute: num('RATE_LIMIT_SUPPORT_PER_MIN', 30),
   },
   ai: {
-    model: env.SUPPORT_MODEL ?? 'claude-opus-5-5',
-    enabled: bool('SUPPORT_LLM_ENABLED', true) && !!(env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN),
+    provider: aiProvider,
+    model: env.SUPPORT_MODEL || (aiProvider === 'gemini' ? 'gemini-helium' : 'claude-opus-5-5'),
+    geminiApiKey: secret('GEMINI_API_KEY'),
   },
 };
 
