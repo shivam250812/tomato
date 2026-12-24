@@ -2,12 +2,12 @@
 
 The backend for a food-delivery dispatch service: orders, signed payment webhooks, rider dispatch with 30-second offers, Redis-backed rider locations, SSE live tracking with ETA, and AI support grounded in real order data.
 
-One deployable, clear modules, Postgres + Redis. **OpenAPI docs at [`/docs`](http://localhost:3000/docs).**
+One deployable, clear modules, Postgres + Redis. **Live: https://tomato-dispatch-pzmo.onrender.com · API docs: [https://tomato-dispatch-pzmo.onrender.com/docs](https://tomato-dispatch-pzmo.onrender.com/docs)**
 
 * **Plan and the seven design iterations** behind it: [`docs/PLAN.md`](docs/PLAN.md)
 * **Every requirement → where it's implemented → how it's verified:** [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md)
 * **Results** (simulator, 300 orders / 100 riders in 2 minutes): **0 double assignments, 0 over-capacity, 0 server errors**, median READY → first offer **5 ms** (see [Results](#results)).
-* **Live deployment:** not deployed yet; the URL goes here. Steps are in [Deployment](#deployment).
+* **Live deployment:** https://tomato-dispatch-pzmo.onrender.com ([health](https://tomato-dispatch-pzmo.onrender.com/health)), checked in [Live site](#live-site).
 
 ## Requirements at a glance
 
@@ -205,11 +205,20 @@ READY → assigned:    p50 2.5 s,   p95 32.8 s   (includes simulated reaction ti
 
 Contract check (`npm run contract`, black-box over HTTP with production timeouts): **33/33 pass**, including the real 30 s offer timeout. A rider that stops pinging shows `online: true` at 55 s and `false` at 64 s.
 
+### Live site
+
+Run against https://tomato-dispatch-pzmo.onrender.com on Render's free plan (0.1 CPU each for the app and Postgres):
+
+* **Contract check:** 33/33, including the real 30 s offer timeout.
+* **Load:** 300 orders in 2 minutes with 100 riders, `PING_MS=5000`: 0 double assignments, no rider above capacity 2, 0 × 5xx in 33k requests. READY → assigned: p50 10.8 s, p95 42.5 s (2.5 s and 32.8 s locally; the difference is mostly the smaller CPU and network distance).
+* **Also checked live:** every illegal transition, cancellation rules, 20 concurrent same-key creates, tampered and parallel-replayed webhooks, capacity, offline after 60 s, batching, surge radius, support rate limit, and an ETA that shrinks as the rider moves.
+* Support currently runs in `deterministic` mode there (no `ANTHROPIC_API_KEY` set).
+
 Tests (`npm test`, 62 tests against real Postgres + Redis with 2 s offers and 3 s offline window): auth/roles/errors, every illegal transition, 20 concurrent same-key orders → 1 order, forged/tampered/stale/future/duplicate webhooks, nearest-rider choice, timeout → next rider, late accept, reject → next rider, capacity 1 with 3 orders, offline rider, batching, 15 concurrent accepts of one offer, the 120-order/40-rider race, SSE events with a shrinking ETA, grounded support answers, the guardrail catching a hallucinated "delivered", free riders found when the nearest 50 are busy, surge radius, menu pricing, login limits, recovery after losing every Postgres connection, and prompt shutdown with a tracker connected.
 
 ## Deployment
 
-* **Render:** New → Blueprint → this repo. Uses the `render.yaml` blueprint (web service from the Dockerfile, Postgres, Key Value/Redis). It sets `EVAL_HOOKS_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, and generates `JWT_SECRET` and `ADMIN_PASSWORD`. Add `ANTHROPIC_API_KEY` to enable the LLM path. All three services use Render's free plans: the app sleeps after 15 idle minutes (which also pauses dispatch), so have an uptime monitor open `/health` every 5 minutes, and free Postgres expires after 30 days. Then run `BASE_URL=https://<your-url> npm run contract` against it, and turn `EVAL_HOOKS_ENABLED` off once grading is over.
+* **Render:** New → Blueprint → this repo. Uses the `render.yaml` blueprint (web service from the Dockerfile, Postgres, Key Value/Redis). It sets `EVAL_HOOKS_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, and generates `JWT_SECRET` and `ADMIN_PASSWORD`. Add `ANTHROPIC_API_KEY` to enable the LLM path. All three services use Render's free plans: the app sleeps after 15 idle minutes (which also pauses dispatch), so have an uptime monitor open `/health` every 5 minutes, and free Postgres expires after 30 days. Then run `BASE_URL=https://tomato-dispatch-pzmo.onrender.com npm run contract` against it, and turn `EVAL_HOOKS_ENABLED` off once grading is over.
 * **Anywhere else:** the Docker image + `DATABASE_URL` + `REDIS_URL`. Scale out with `ROLE=api` (stateless, many) and `ROLE=worker` (jobs + sweeper; jobs are claimed with SKIP LOCKED and the sweeper elects a leader with an advisory lock, so several are safe).
 * CI: `.github/workflows/ci.yml` runs typecheck and tests against Postgres + Redis service containers.
 

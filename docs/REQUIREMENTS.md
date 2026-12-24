@@ -70,7 +70,7 @@ Every line of the brief → where it is implemented → how it is verified.
 | | |
 |---|---|
 | Tests | 62 integration/unit tests on real Postgres + Redis; CI workflow |
-| Deployment | Dockerfile, docker-compose, `render.yaml`; **live URL still to be added** |
+| Deployment | Dockerfile, docker-compose, `render.yaml`; live at https://tomato-dispatch-pzmo.onrender.com (contract check 33/33) |
 | Resilience | survives losing Postgres connections, drains with SSE streams open, `/health` returns 503 when a store is down |
 | Docs | README, `docs/PLAN.md`, this file, OpenAPI at `/docs` |
 | Repo | public: https://github.com/shivam250812/tomato |
@@ -82,11 +82,11 @@ Every line of the brief → where it is implemented → how it is verified.
 | API design and auth | 10 | M1 rows; `/docs` |
 | State machine and idempotency | 15 | M2 rows |
 | Location store | 10 | M3 rows |
-| Dispatch under concurrency | 20 | M4 rows; 300 orders / 100 riders in 2 min: 0 double assignments, 0 over capacity, 0 server errors |
+| Dispatch under concurrency | 20 | M4 rows; 300 orders / 100 riders in 2 min: 0 double assignments, 0 over capacity, 0 server errors, both locally and on the live site |
 | Realtime tracking and ETA | 15 | M5 rows |
 | Payment webhook | 10 | M6 rows: forged, tampered, stale and replayed events are all rejected |
 | AI support | 10 | M7 rows |
-| Engineering | 10 | 62 tests, CI, Docker, docs; deployment pending |
-| Bonus | +30 | batching, surge-aware assignment, rate limiting; "working live" needs the deployment |
+| Engineering | 10 | 62 tests, CI, Docker, docs, live deployment |
+| Bonus | +30 | batching, surge-aware assignment, rate limiting; all three checked on the live site |
 
 Walkthrough questions (double assignment, late accept, scaling location writes) are answered in the README under "Walkthrough answers".

@@ -180,6 +180,8 @@ async function main() {
       if ((await call('GET', `/api/riders/${r.id}/offers`, { token: r.token })).body.offers?.some((x: any) => x.order_id === o2.id)) moved = true;
     }
     check(moved, 'M4 after timeout the order moved to the next rider');
+    // don't leave a READY order behind for the next run's riders to pick up
+    await call('POST', `/api/orders/${o2.id}/status`, { token: rest.token, body: { status: 'CANCELLED' } });
   }
   return finish();
 }
