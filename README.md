@@ -36,7 +36,7 @@ docker compose up --build                      # http://localhost:3000/docs
 npm ci
 EVAL_HOOKS_ENABLED=true DATABASE_URL=postgres://postgres@localhost:5432/tomato npm start
 
-npm test                                       # 65 tests, needs Postgres + Redis (see test/env.ts)
+npm test                                       # 66 tests, needs Postgres + Redis (see test/env.ts)
 ORDERS=300 RIDERS=100 ORDER_WINDOW_S=120 npm run simulate   # load + race simulator (set ADMIN_PASSWORD on server and simulator to also check server invariants)
 BASE_URL=http://localhost:3000 npm run contract   # 33 black-box checks of the brief's contract (real 30 s timeout)
 ```
@@ -178,7 +178,7 @@ The tests fire 15 concurrent accepts of one offer, plus 120 orders flipped READY
 
 ## AI support (`POST /api/support/ask`)
 
-* Gemini (`gemini-helium`, low thinking, Interactions API with `store: false`) when `GEMINI_API_KEY` is set, else Claude (`claude-opus-5-5`, low effort, SDK tool runner) when `ANTHROPIC_API_KEY` is set. Both use the same tools: `get_order`, `get_rider_eta`, `get_order_timeline`, `classify_delay`, `list_my_orders`. **Authorization is bound from the JWT inside the tools**; the model's arguments can't reach another customer's order.
+* Gemini (`gemini-3.5-flash-lite`, then `gemini-helium` and `gemini-3.1-flash-lite` if it is busy; Interactions API with `store: false`) when `GEMINI_API_KEY` is set, else Claude (`claude-opus-5-5`, low effort, SDK tool runner) when `ANTHROPIC_API_KEY` is set. Both use the same tools: `get_order`, `get_rider_eta`, `get_order_timeline`, `classify_delay`, `list_my_orders`. **Authorization is bound from the JWT inside the tools**; the model's arguments can't reach another customer's order.
 * The system prompt allows only facts returned by tools. A **guardrail** scans the answer for status claims the order hasn't reached (e.g. "delivered" while `PICKED_UP`) or answers made without a tool call, and falls back to the deterministic answer when it finds one.
 * With no API key (or on a refusal, error, rate limit or 25 s Gemini timeout), the same tools drive a deterministic template responder. The endpoint always answers from real data, and tests cover both paths (LLM replies are faked).
 * Response: `{answer, order_id, status, intent, eta, delay, mode: "llm"|"deterministic", grounding: {tool_calls}}`.
@@ -214,7 +214,7 @@ Run against https://tomato-dispatch-pzmo.onrender.com on Render's free plan (0.1
 * **Also checked live:** every illegal transition, cancellation rules, 20 concurrent same-key creates, tampered and parallel-replayed webhooks, capacity, offline after 60 s, batching, surge radius, support rate limit, and an ETA that shrinks as the rider moves.
 * Support currently runs in `deterministic` mode there (no LLM key set).
 
-Tests (`npm test`, 65 tests against real Postgres + Redis with 2 s offers and 3 s offline window): auth/roles/errors, every illegal transition, 20 concurrent same-key orders → 1 order, forged/tampered/stale/future/duplicate webhooks, nearest-rider choice, timeout → next rider, late accept, reject → next rider, capacity 1 with 3 orders, offline rider, batching, 15 concurrent accepts of one offer, the 120-order/40-rider race, SSE events with a shrinking ETA, grounded support answers, the guardrail catching a hallucinated "delivered", free riders found when the nearest 50 are busy, surge radius, menu pricing, login limits, recovery after losing every Postgres connection, and prompt shutdown with a tracker connected.
+Tests (`npm test`, 66 tests against real Postgres + Redis with 2 s offers and 3 s offline window): auth/roles/errors, every illegal transition, 20 concurrent same-key orders → 1 order, forged/tampered/stale/future/duplicate webhooks, nearest-rider choice, timeout → next rider, late accept, reject → next rider, capacity 1 with 3 orders, offline rider, batching, 15 concurrent accepts of one offer, the 120-order/40-rider race, SSE events with a shrinking ETA, grounded support answers, the guardrail catching a hallucinated "delivered", free riders found when the nearest 50 are busy, surge radius, menu pricing, login limits, recovery after losing every Postgres connection, and prompt shutdown with a tracker connected.
 
 ## Deployment
 
@@ -239,7 +239,7 @@ Tests (`npm test`, 65 tests against real Postgres + Redis with 2 s offers and 3 
 | `SURGE_THRESHOLD`, `SURGE_RADIUS_FACTOR`, `SURGE_BATCH_FACTOR` | 1.5, 1.5, 2 | surge-aware assignment |
 | `RATE_LIMIT_LOGIN_PER_MIN` | 10 | login attempts per account |
 | `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` | unset | LLM support path; Gemini is used if both are set |
-| `SUPPORT_MODEL` | `gemini-helium` / `claude-opus-5-5` | default depends on the provider |
+| `SUPPORT_MODEL` | depends on the provider | one Claude model, or a comma-separated list of Gemini models tried in order |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | | seeds an admin login; the only way to get an admin token |
 | `RATE_LIMIT_ENABLED` | `true` | |
 | `AUTO_ACCEPT_ON_PAYMENT` | `true` | payment moves PLACED → ACCEPTED |

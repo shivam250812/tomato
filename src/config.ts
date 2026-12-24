@@ -107,7 +107,10 @@ export const config = {
   },
   ai: {
     provider: aiProvider,
-    model: env.SUPPORT_MODEL || (aiProvider === 'gemini' ? 'gemini-helium' : 'claude-opus-5-5'),
+    /** Claude model */
+    model: env.SUPPORT_MODEL || 'claude-opus-5-5',
+    /** tried in order; all on Google's free tier */
+    geminiModels: (env.SUPPORT_MODEL || 'gemini-3.5-flash-lite,gemini-helium,gemini-3.1-flash-lite').split(',').map((m) => m.trim()).filter(Boolean),
     geminiApiKey: secret('GEMINI_API_KEY'),
   },
 };

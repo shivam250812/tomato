@@ -23,6 +23,9 @@ interface Step {
 
 const MAX_TURNS = 6;
 const TOTAL_TIMEOUT_MS = 25_000;
+const REQUEST_TIMEOUT_MS = 8_000;
+/** Busy, rate limited or retired: another model may still answer. A bad key or request won't improve. */
+const TRY_NEXT_MODEL = new Set([404, 408, 429, 500, 502, 503, 504]);
 
 export class GeminiError extends Error {
   readonly status: number;
@@ -32,9 +35,31 @@ export class GeminiError extends Error {
   }
 }
 
-export async function runGemini(opts: { system: string; user: string; tools: LlmTool[] }): Promise<{ text: string; model: string }> {
-  const signal = AbortSignal.timeout(TOTAL_TIMEOUT_MS);
-  const model = config.ai.model;
+interface RunOptions {
+  system: string;
+  user: string;
+  tools: LlmTool[];
+}
+
+/** Free-tier models are often overloaded, so try each configured model in turn. */
+export async function runGemini(opts: RunOptions): Promise<{ text: string; model: string }> {
+  const deadline = Date.now() + TOTAL_TIMEOUT_MS;
+  let lastError: unknown;
+  for (const model of config.ai.geminiModels) {
+    if (Date.now() >= deadline) break;
+    try {
+      return await runModel(model, deadline, opts);
+    } catch (e: any) {
+      const retryable = e?.name === 'TimeoutError' || (e instanceof GeminiError && TRY_NEXT_MODEL.has(e.status));
+      if (!retryable) throw e;
+      console.error(`[support] ${model} unavailable: ${e.message}`);
+      lastError = e;
+    }
+  }
+  throw lastError ?? new Error('no Gemini model configured');
+}
+
+async function runModel(model: string, deadline: number, opts: RunOptions): Promise<{ text: string; model: string }> {
   const history: unknown[] = [{ type: 'user_input', content: opts.user }];
   const tools = opts.tools.map(({ name, description, parameters }) => ({ type: 'function', name, description, parameters }));
 
@@ -43,7 +68,7 @@ export async function runGemini(opts: { system: string; user: string; tools: Llm
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-goog-api-key': config.ai.geminiApiKey },
       body: JSON.stringify({ model, store: false, system_instruction: opts.system, generation_config: { thinking_level: 'low' }, tools, input: history }),
-      signal,
+      signal: AbortSignal.timeout(Math.max(1, Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now()))),
     });
     if (!res.ok) throw new GeminiError(res.status, (await res.text()).slice(0, 300));
     const steps = ((await res.json()) as { steps?: Step[] }).steps ?? [];

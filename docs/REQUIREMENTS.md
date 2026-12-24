@@ -69,7 +69,7 @@ Every line of the brief → where it is implemented → how it is verified.
 
 | | |
 |---|---|
-| Tests | 65 integration/unit tests on real Postgres + Redis; CI workflow |
+| Tests | 66 integration/unit tests on real Postgres + Redis; CI workflow |
 | Deployment | Dockerfile, docker-compose, `render.yaml`; live at https://tomato-dispatch-pzmo.onrender.com (contract check 33/33) |
 | Resilience | survives losing Postgres connections, drains with SSE streams open, `/health` returns 503 when a store is down |
 | Docs | README, `docs/PLAN.md`, this file, OpenAPI at `/docs` |
@@ -86,7 +86,7 @@ Every line of the brief → where it is implemented → how it is verified.
 | Realtime tracking and ETA | 15 | M5 rows |
 | Payment webhook | 10 | M6 rows: forged, tampered, stale and replayed events are all rejected |
 | AI support | 10 | M7 rows |
-| Engineering | 10 | 65 tests, CI, Docker, docs, live deployment |
+| Engineering | 10 | 66 tests, CI, Docker, docs, live deployment |
 | Bonus | +30 | batching, surge-aware assignment, rate limiting; all three checked on the live site |
 
 Walkthrough questions (double assignment, late accept, scaling location writes) are answered in the README under "Walkthrough answers".

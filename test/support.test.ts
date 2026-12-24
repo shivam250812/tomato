@@ -161,6 +161,15 @@ describe('Gemini', () => {
     expect(JSON.parse(result.result[0].text)).toMatchObject({ order_id: o.id, status: 'PLACED' });
   });
 
+  it('tries the next model when one is overloaded', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const o = await placeOrder(ctx, a.customers[0], a.restaurants[0]);
+    const requests = mockGemini({ status: 503 }, lookUp(o.id), say('Your order is placed.'));
+    const r = await ask(a.customers[0].token, 'Where is my order?', o.id);
+    expect(r.body).toMatchObject({ mode: 'llm', model: config.ai.geminiModels[1] });
+    expect(requests.map((q) => q.body.model)).toEqual([config.ai.geminiModels[0], config.ai.geminiModels[1], config.ai.geminiModels[1]]);
+  });
+
   it("does not let the model read another customer's order", async () => {
     const mine = await placeOrder(ctx, a.customers[0], a.restaurants[0]);
     const theirs = await placeOrder(ctx, a.customers[1], a.restaurants[0]);
