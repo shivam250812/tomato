@@ -30,6 +30,8 @@ export const TRANSITIONS: Record<Status, Partial<Record<Status, Role[]>>> = {
   CANCELLED: {},
 };
 
+const MAX_SUBTOTAL_CENTS = 10_000_000;
+
 export interface CreateOrderInput {
   restaurant_id: string;
   items?: Array<{ menu_item_id?: string; name?: string; price?: number; quantity: number }>;
@@ -85,6 +87,7 @@ export async function createOrder(deps: Deps, p: Principal, idemKey: string, inp
     [r.id],
   );
   const byId = new Map(menu.rows.map((m) => [m.id, m]));
+  const byName = new Map(menu.rows.map((m) => [m.name.toLowerCase(), m]));
   let requested = input.items ?? [];
   if (requested.length === 0) {
     if (!menu.rows[0]) throw errors.badRequest('VALIDATION_ERROR', 'items is required');
@@ -96,12 +99,18 @@ export async function createOrder(deps: Deps, p: Principal, idemKey: string, inp
       if (!m) throw errors.unprocessable('MENU_ITEM_NOT_FOUND', `items[${idx}].menu_item_id is not on this restaurant's menu`);
       return { menu_item_id: m.id, name: m.name, unit_price_cents: m.price_cents, quantity: it.quantity };
     }
+    const named = it.name && byName.get(it.name.trim().toLowerCase());
+    if (named) return { menu_item_id: named.id, name: named.name, unit_price_cents: named.price_cents, quantity: it.quantity };
+    // Customers must not set their own prices. Test clients don't know the menu, so eval mode allows it.
+    if (it.name && !config.evalHooksEnabled) throw errors.unprocessable('MENU_ITEM_NOT_FOUND', `items[${idx}].name is not on this restaurant's menu`);
     if (it.price === undefined || !it.name) {
       throw errors.badRequest('VALIDATION_ERROR', `items[${idx}] needs menu_item_id, or name and price`);
     }
     return { menu_item_id: null, name: it.name, unit_price_cents: Math.round(it.price * 100), quantity: it.quantity };
   });
   const subtotal = lines.reduce((s, l) => s + l.unit_price_cents * l.quantity, 0);
+
+  if (subtotal > MAX_SUBTOTAL_CENTS) throw errors.unprocessable('ORDER_TOO_LARGE', `Order subtotal cannot exceed ${MAX_SUBTOTAL_CENTS / 100}`);
 
   let drop = input.delivery_location;
   if (!drop) {

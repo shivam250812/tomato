@@ -17,15 +17,24 @@ function bool(name: string, def: boolean): boolean {
   return ['1', 'true', 'yes', 'on'].includes(v.toLowerCase());
 }
 
+/** A published default secret would let anyone mint admin tokens, so production must set its own. */
+function jwtSecret(): string {
+  if (env.JWT_SECRET) return env.JWT_SECRET;
+  if (env.NODE_ENV === 'production') throw new Error('JWT_SECRET must be set when NODE_ENV=production');
+  return 'dev-only-jwt-secret-change-me';
+}
+
 export const config = {
   port: num('PORT', 3000),
   host: env.HOST ?? '0.0.0.0',
+  /** reverse proxies in front of the app; 0 = ignore X-Forwarded-For, which clients can forge */
+  trustProxyHops: num('TRUST_PROXY_HOPS', 0),
   /** all = API + workers + sweeper in one process; api = HTTP only; worker = jobs + sweeper only */
   role: (env.ROLE ?? 'all') as 'all' | 'api' | 'worker',
   databaseUrl: env.DATABASE_URL ?? 'postgres://postgres@localhost:5432/tomato',
   redisUrl: env.REDIS_URL ?? 'redis://localhost:6379',
   redisPrefix: env.REDIS_PREFIX ?? 'tomato:',
-  jwtSecret: env.JWT_SECRET ?? 'dev-only-jwt-secret-change-me',
+  jwtSecret: jwtSecret(),
   jwtTtlSeconds: num('JWT_TTL_SECONDS', 7 * 24 * 3600),
   webhookSecret: env.PAYMENT_WEBHOOK_SECRET ?? 'whsec_aiopen_r2_test',
   webhookToleranceSeconds: num('WEBHOOK_TOLERANCE_SECONDS', 300),
@@ -43,7 +52,11 @@ export const config = {
     batchBonusKm: num('BATCH_BONUS_KM', 1.5),
     batchMaxDropoffGapKm: num('BATCH_MAX_DROPOFF_GAP_KM', 2.5),
     batchSameRestaurantKm: num('BATCH_SAME_PICKUP_KM', 0.3),
+    /** riders looked at first; widened automatically when they are all busy */
     candidateCount: num('DISPATCH_CANDIDATES', 50),
+    surgeThreshold: num('SURGE_THRESHOLD', 1.5),
+    surgeRadiusFactor: num('SURGE_RADIUS_FACTOR', 1.5),
+    surgeBatchFactor: num('SURGE_BATCH_FACTOR', 2),
   },
   riders: {
     offlineAfterSeconds: num('RIDER_OFFLINE_SECONDS', 60),
@@ -73,6 +86,8 @@ export const config = {
     enabled: bool('RATE_LIMIT_ENABLED', true),
     defaultPerMinute: num('RATE_LIMIT_DEFAULT_PER_MIN', 1200),
     locationPerMinute: num('RATE_LIMIT_LOCATION_PER_MIN', 600),
+    /** login attempts per email, whatever IP they come from */
+    loginPerMinute: num('RATE_LIMIT_LOGIN_PER_MIN', 10),
     supportPerMinute: num('RATE_LIMIT_SUPPORT_PER_MIN', 30),
   },
   ai: {

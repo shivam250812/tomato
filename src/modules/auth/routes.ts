@@ -4,6 +4,7 @@ import type { Deps } from '../../deps.ts';
 import { withTx } from '../../infra/db.ts';
 import { authenticate, hashPassword, signToken, verifyPassword } from '../../lib/auth.ts';
 import { errors } from '../../lib/errors.ts';
+import { limitLogin } from '../../lib/rateLimit.ts';
 import { zLat, zLng } from '../../lib/validate.ts';
 import { seedRiderOnline } from '../../infra/redis.ts';
 
@@ -43,6 +44,7 @@ export const authRoutes = (deps: Deps): FastifyPluginAsyncZod => async (app) => 
   app.post('/api/auth/login', {
     schema: { tags: ['auth'], security: [], body: z.object({ email: z.string().email(), password: z.string().min(1) }), summary: 'Exchange email + password for a JWT' },
   }, async (req) => {
+    await limitLogin(deps.redis, req.body.email.toLowerCase());
     const { rows } = await deps.db.query<{ id: string; role: any; password_hash: string | null }>(
       `SELECT id, role, password_hash FROM users WHERE email = $1`,
       [req.body.email.toLowerCase()],

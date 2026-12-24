@@ -107,7 +107,7 @@ export const riderRoutes = (deps: Deps, flusher: PositionFlusher | null): Fastif
   }, async (req, reply) => {
     const p = authenticate(req);
     assertSelfOrAdmin(p, req.params.id);
-    const offers = await listOffers(deps, req.params.id);
-    await openSse(req, reply, deps.bus, keys.riderChannel(req.params.id), offers.map((o) => ({ event: 'offer', data: o })));
+    await openSse(req, reply, deps.bus, keys.riderChannel(req.params.id), async () =>
+      (await listOffers(deps, req.params.id)).map((o) => ({ event: 'offer', data: o })));
   });
 };

@@ -49,15 +49,25 @@ export class Sweeper {
     if (this.timer) clearTimeout(this.timer);
     while (this.busy) await new Promise((r) => setTimeout(r, 20));
     if (this.lockClient) {
-      await this.lockClient.query('SELECT pg_advisory_unlock(777001)').catch(() => {});
-      this.lockClient.release();
+      const client = this.lockClient;
       this.lockClient = null;
+      client.release(true); // closing the connection releases the advisory lock
     }
   }
 
   private async ensureLeader(): Promise<boolean> {
     if (this.leader) return true;
-    if (!this.lockClient) this.lockClient = await this.deps.db.connect();
+    if (!this.lockClient) {
+      const client = await this.deps.db.connect();
+      this.lockClient = client;
+      // The advisory lock dies with its connection: step down and compete for it again.
+      client.once('error', (err) => {
+        if (this.lockClient !== client) return;
+        this.leader = false;
+        this.lockClient = null;
+        client.release(err);
+      });
+    }
     const { rows } = await this.lockClient.query<{ ok: boolean }>('SELECT pg_try_advisory_lock(777001) AS ok');
     this.leader = rows[0].ok;
     return this.leader;

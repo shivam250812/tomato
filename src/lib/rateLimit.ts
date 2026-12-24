@@ -2,12 +2,13 @@ import type { FastifyRequest, FastifyReply } from 'fastify';
 import type { Redis } from 'ioredis';
 import { config } from '../config.ts';
 import { keys } from '../infra/redis.ts';
+import { AppError } from './errors.ts';
 import { extractToken, verifyToken } from './auth.ts';
 
 /**
  * Redis fixed-window rate limiting (per principal, else per IP), per route class.
  * Shared across instances. Responds 429 RATE_LIMITED with Retry-After.
- * Location pings get their own budget: a rider at 1 ping/5 s uses 12 of 120/min.
+ * Location pings get their own budget: a rider at 1 ping/5 s uses 12 of 600/min.
  */
 function classify(url: string, method: string): { cls: string; limit: number } | null {
   if (url.startsWith('/docs') || url === '/health' || url.startsWith('/api/eval/') || url.endsWith('/track') || url.endsWith('/stream')) return null;
@@ -16,6 +17,15 @@ function classify(url: string, method: string): { cls: string; limit: number } |
   if (url.startsWith('/api/support/')) return { cls: 'support', limit: config.rateLimit.supportPerMinute };
   if (url.startsWith('/api/auth/')) return { cls: 'auth', limit: 60 };
   return { cls: 'api', limit: config.rateLimit.defaultPerMinute };
+}
+
+/** Caps password guesses against one account, however many IPs they come from. */
+export async function limitLogin(redis: Redis, email: string): Promise<void> {
+  if (!config.rateLimit.enabled) return;
+  const key = keys.rate(`login:${email}:${Math.floor(Date.now() / 60_000)}`);
+  const count = await redis.incr(key);
+  if (count === 1) await redis.expire(key, 65);
+  if (count > config.rateLimit.loginPerMinute) throw new AppError(429, 'RATE_LIMITED', 'Too many login attempts for this account; retry in a minute');
 }
 
 export function rateLimitHook(redis: Redis) {

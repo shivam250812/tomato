@@ -2,19 +2,38 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { Bus, BusMessage } from './bus.ts';
 
 /**
- * Open an SSE stream: send `initial` events, then relay every message published on `channel`
- * until the client disconnects. Heartbeat comments keep proxies from closing idle streams.
+ * Open an SSE stream: subscribe to `channel`, send the events from `loadInitial`, then relay every
+ * message until the client disconnects. State is loaded AFTER subscribing, so a change that lands
+ * while the stream is opening shows up in the snapshot, the relay, or both, but is never lost.
+ * Heartbeat comments keep proxies from closing idle streams.
  */
 export async function openSse(
   req: FastifyRequest,
   reply: FastifyReply,
   bus: Bus,
   channel: string,
-  initial: BusMessage[],
-  opts: { closeAfterInitial?: boolean } = {},
+  loadInitial: () => Promise<BusMessage[]>,
 ): Promise<void> {
-  reply.hijack();
+  const buffered: BusMessage[] = [];
+  let ready = false;
+  let seq = 0;
   const res = reply.raw;
+  const send = (m: BusMessage) => {
+    if (res.writableEnded || res.destroyed) return;
+    res.write(`id: ${Date.now()}-${seq++}\nevent: ${m.event}\ndata: ${JSON.stringify(m.data)}\n\n`);
+  };
+
+  const unsubscribe = await bus.subscribe(channel, (m) => (ready ? send(m) : buffered.push(m)));
+  let initial: BusMessage[];
+  try {
+    initial = await loadInitial();
+  } catch (e) {
+    await unsubscribe();
+    throw e; // nothing sent yet, so the client gets a normal JSON error
+  }
+  if (res.destroyed) return unsubscribe(); // client left while we were loading
+
+  reply.hijack();
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
@@ -22,31 +41,19 @@ export async function openSse(
     'X-Accel-Buffering': 'no',
     'Access-Control-Allow-Origin': '*',
   });
-  let seq = 0;
-  const send = (m: BusMessage) => {
-    if (res.writableEnded) return;
-    res.write(`id: ${Date.now()}-${seq++}\nevent: ${m.event}\ndata: ${JSON.stringify(m.data)}\n\n`);
-  };
   res.write('retry: 3000\n\n');
-
-  // Subscribe BEFORE sending the snapshot, so nothing published in between is lost.
-  const buffered: BusMessage[] = [];
-  let ready = false;
-  const unsubscribe = await bus.subscribe(channel, (m) => (ready ? send(m) : buffered.push(m)));
   for (const m of initial) send(m);
   ready = true;
   for (const m of buffered) send(m);
 
-  if (opts.closeAfterInitial) {
-    await unsubscribe();
-    res.end();
-    return;
-  }
   const hb = setInterval(() => !res.writableEnded && res.write(`: ping ${Date.now()}\n\n`), 15000);
+  const end = () => res.end(() => res.socket?.destroy());
+  bus.streams.add(end);
   const close = () => {
     clearInterval(hb);
+    bus.streams.delete(end);
     unsubscribe().catch(() => {});
   };
-  req.raw.on('close', close);
+  res.on('close', close);
   res.on('error', close);
 }

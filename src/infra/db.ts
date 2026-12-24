@@ -15,6 +15,11 @@ pg.types.setTypeParser(1700, (v) => Number(v));
 export function createDb(url: string, max = 30): Db {
   const pool = new pg.Pool({ connectionString: url, max, idleTimeoutMillis: 30_000 });
   pool.on('error', (err) => console.error('[pg] idle client error', err.message));
+  // The pool only listens for errors on IDLE clients. A checked-out one (LISTEN, advisory lock, open
+  // transaction) that loses its connection would otherwise emit an unhandled 'error' and kill the process.
+  pool.on('connect', (client) => {
+    client.on('error', (err) => console.error('[pg] connection lost', err.message));
+  });
   return pool;
 }
 

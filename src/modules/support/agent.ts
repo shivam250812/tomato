@@ -49,7 +49,7 @@ const SYSTEM = `You are Tomato's customer support assistant for food delivery or
 Rules:
 - Answer ONLY from data returned by your tools in this conversation. Never guess or invent an order status, rider position, time, or reason.
 - Always call get_order before describing an order. For "where is my order" also call get_rider_eta. For "why is it late" also call classify_delay (and get_order_timeline if useful).
-- If no order id is given, call list_my_orders and pick the most recent order that is not DELIVERED or CANCELLED (or the most recent order if all are finished).
+- The question is about the order id given with it. Use list_my_orders only if the customer asks about their other orders.
 - Report the status exactly as the tool returned it. If a tool returns null for something (e.g. no ETA, no rider location), say it is not available yet.
 - Express times relative to now ("about 12 minutes") using eta_seconds. Use plain language, 2-4 sentences, no markdown, no internal ids except the order id.
 - For lateness, explain using the delay reasons from classify_delay; if it says the order is not late, say so and give the promised time.`;
@@ -143,9 +143,14 @@ export function contradictedClaims(answer: string, actual: string): string[] {
   return bad;
 }
 
-async function resolveOrderId(tools: SupportTools, given?: string): Promise<string> {
+/** Explicit id, else the order named in the question (full id, or the 8-character one our answers use), else the latest active one. */
+async function resolveOrderId(tools: SupportTools, question: string, given?: string): Promise<string> {
   if (given) return given;
+  const full = /\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/i.exec(question);
+  if (full) return full[0].toLowerCase();
   const mine = await tools.list_my_orders();
+  const short = (question.toLowerCase().match(/\b[0-9a-f]{8}\b/g) ?? []).flatMap((s) => mine.filter((o) => o.order_id.startsWith(s)));
+  if (short[0]) return short[0].order_id;
   if (mine.length === 0) throw errors.notFound('order');
   return (mine.find((o) => !['DELIVERED', 'CANCELLED'].includes(o.status)) ?? mine[0]).order_id;
 }
@@ -154,7 +159,7 @@ export async function askSupport(deps: Deps, p: Principal, input: AskInput, clie
   if (p.role !== 'customer' && p.role !== 'admin') throw errors.forbidden('Support chat is for customers');
   const tools = supportTools(deps, p);
   const intent = detectIntent(input.question);
-  const orderId = await resolveOrderId(tools, input.order_id);
+  const orderId = await resolveOrderId(tools, input.question, input.order_id);
 
   // Ground truth, fetched by the same tools the model uses. Also validates access (404 for others' orders).
   const trace: ToolCall[] = [{ name: 'get_order', input: { order_id: orderId } }];
@@ -207,7 +212,7 @@ export async function askSupport(deps: Deps, p: Principal, input: AskInput, clie
       messages: [
         {
           role: 'user',
-          content: `Current time: ${new Date().toISOString()}\nOrder id (if known): ${input.order_id ?? 'not given'}\n\nCustomer question: ${input.question}`,
+          content: `Current time: ${new Date().toISOString()}\nOrder id: ${orderId}\n\nCustomer question: ${input.question}`,
         },
       ],
     });

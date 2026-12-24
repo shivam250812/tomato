@@ -48,9 +48,10 @@ export class Bus {
     if (!set) {
       set = new Set();
       this.listeners.set(channel, set);
-      await this.sub.subscribe(channel);
     }
     set.add(listener);
+    // Every caller waits for the confirmation, including one that joins while the first is in flight.
+    await this.sub.subscribe(channel);
     return async () => {
       const s = this.listeners.get(channel);
       if (!s) return;
@@ -60,6 +61,12 @@ export class Bus {
         await this.sub.unsubscribe(channel).catch(() => {});
       }
     };
+  }
+
+  /** Open SSE streams on this instance, so shutdown can end them instead of waiting on them. */
+  readonly streams = new Set<() => void>();
+  closeStreams(): void {
+    for (const end of [...this.streams]) end();
   }
 
   subscriberCount(): number {

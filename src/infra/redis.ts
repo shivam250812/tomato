@@ -25,7 +25,9 @@ export const keys = {
 
 /**
  * Location ping, atomically:
- *   - reject out-of-order pings (client ts older than the stored one)
+ *   - reject out-of-order pings. Client timestamps are only compared with earlier CLIENT timestamps
+ *     (cts), never with our clock, so a phone with a slow clock isn't ignored. A jump back of more
+ *     than 60 s means the phone's clock was corrected, so it is accepted.
  *   - update GEO index, last-seen ZSET (server clock) and the location hash
  *   - maintain an EWMA of observed speed (m/s), only while actually moving
  *   - return the rider's active order ids so the caller can publish to them
@@ -39,14 +41,17 @@ local ts = tonumber(ARGV[4])
 local defSpeed, minSpeed, maxSpeed = tonumber(ARGV[5]), tonumber(ARGV[6]), tonumber(ARGV[7])
 local t = redis.call('TIME')
 local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-if ts == nil or ts <= 0 then ts = nowMs end
+if ts ~= nil and ts <= 0 then ts = nil end
 
-local prev = redis.call('HMGET', loc, 'lat', 'lng', 'ts', 'speed')
+local prev = redis.call('HMGET', loc, 'lat', 'lng', 'ts', 'speed', 'cts')
 local speed = tonumber(prev[4]) or defSpeed
 if prev[3] then
-  local pts = tonumber(prev[3])
-  if ts < pts then return {0, tostring(speed), 1} end
-  local dt = (ts - pts) / 1000
+  local cts = tonumber(prev[5])
+  if ts and cts and ts < cts and cts - ts <= 60000 then
+    return {0, tostring(speed), redis.call('ZSCORE', seen, id) and 1 or 0}
+  end
+  local dt = (nowMs - tonumber(prev[3])) / 1000
+  if ts and cts and ts >= cts then dt = (ts - cts) / 1000 end
   if dt >= 1 and dt <= 120 then
     local rad = math.pi / 180
     local plat, plng = tonumber(prev[1]), tonumber(prev[2])
@@ -65,7 +70,8 @@ end
 redis.call('GEOADD', geo, lng, lat, id)
 local wasOnline = redis.call('ZSCORE', seen, id)
 redis.call('ZADD', seen, nowMs, id)
-redis.call('HSET', loc, 'lat', ARGV[2], 'lng', ARGV[3], 'ts', ts, 'speed', tostring(speed))
+redis.call('HSET', loc, 'lat', ARGV[2], 'lng', ARGV[3], 'ts', nowMs, 'speed', tostring(speed))
+if ts then redis.call('HSET', loc, 'cts', ts) end
 redis.call('EXPIRE', loc, 86400)
 local res = {1, tostring(speed), wasOnline and 1 or 0}
 local ids = redis.call('SMEMBERS', orders)

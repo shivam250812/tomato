@@ -8,6 +8,7 @@
  *   ORDERS=300 RIDERS=100 ORDER_WINDOW_S=120 npm run simulate   # the evaluation's scenario
  *
  * Env: BASE_URL, ORDERS, RIDERS, RESTAURANTS, CUSTOMERS, ORDER_WINDOW_S, PING_MS,
+ *      ADMIN_EMAIL, ADMIN_PASSWORD (to also check the server's invariants),
  *      SIM_SPEED_KMH (accelerated rider speed), IGNORE_RATE, REJECT_RATE, WEBHOOK_SECRET, TIMEOUT_S
  */
 import { createHmac, randomUUID } from 'node:crypto';
@@ -53,6 +54,7 @@ const stats = {
 const assignedTo = new Map<string, Set<string>>(); // order → riders that got a successful (non-idempotent) accept
 const readyAt = new Map<string, number>();
 const assignLatency: number[] = [];
+let maxLoad = 0; // most orders any rider held at once
 
 async function call(method: string, path: string, token?: string, body?: unknown, headers: Record<string, string> = {}) {
   stats.requests++;
@@ -159,6 +161,7 @@ class RiderAgent {
               assignedTo.get(of.order_id)!.add(this.a.id);
               const ra = readyAt.get(of.order_id);
               if (ra) assignLatency.push((Date.now() - ra) / 1000);
+              maxLoad = Math.max(maxLoad, this.tasks.length + 1);
               this.tasks.push({ orderId: of.order_id, pickup: of.pickup, dropoff: of.dropoff, picked: false });
             } else if (res.status === 409 && res.body.error?.code === 'OFFER_EXPIRED') stats.acceptExpired++;
             else if (res.status === 409) stats.acceptOther409++;
@@ -220,7 +223,11 @@ async function main() {
   console.log(`[sim] ${BASE}: ${ORDERS} orders over ${WINDOW_S}s, ${RIDERS} riders, ${RESTAURANTS} restaurants`);
   const actors = await call('POST', '/api/eval/actors', undefined, { riders: RIDERS, restaurants: RESTAURANTS, customers: CUSTOMERS, near: CENTER, rider_capacity: 2 });
   if (actors.status !== 201) throw new Error(`eval hooks unavailable (${actors.status}); start the server with EVAL_HOOKS_ENABLED=true`);
-  const admin = (await call('POST', '/api/eval/admin-token')).body.token as string;
+  // Server-side invariants need an admin login; without one the client-side checks still run.
+  const admin: string | null = env.ADMIN_PASSWORD
+    ? (await call('POST', '/api/auth/login', undefined, { email: env.ADMIN_EMAIL ?? 'admin@tomato.local', password: env.ADMIN_PASSWORD })).body.token ?? null
+    : null;
+  if (env.ADMIN_PASSWORD && !admin) throw new Error('admin login failed: check ADMIN_EMAIL / ADMIN_PASSWORD');
   const riders = (actors.body.riders as Actor[]).map((a) => new RiderAgent(a));
   for (const r of riders) { void r.moveLoop(); void r.offerLoop(); }
 
@@ -250,8 +257,8 @@ async function main() {
   clearInterval(report);
   for (const r of riders) r.alive = false;
 
-  const inv = (await call('GET', '/api/admin/invariants', admin)).body;
-  const serverStats = (await call('GET', '/api/admin/stats', admin)).body;
+  const inv = admin ? (await call('GET', '/api/admin/invariants', admin)).body : null;
+  const serverStats = admin ? (await call('GET', '/api/admin/stats', admin)).body : null;
   const doubles = [...assignedTo.values()].filter((s) => s.size > 1).length;
   const lat = assignLatency.sort((a, b) => a - b);
   const pct = (p: number) => (lat.length ? lat[Math.min(lat.length - 1, Math.floor(p * lat.length))].toFixed(1) : 'n/a');
@@ -261,10 +268,11 @@ async function main() {
     ...stats,
     client_observed_double_assignments: doubles,
     ready_to_assigned_s: { p50: pct(0.5), p95: pct(0.95), max: lat.length ? lat[lat.length - 1].toFixed(1) : 'n/a' },
-    server_invariants: inv,
-    server_stats: { orders_by_status: serverStats.orders_by_status, offers_by_status: serverStats.offers_by_status },
+    client_observed_max_load: maxLoad,
+    server_invariants: inv ?? 'skipped (set ADMIN_PASSWORD)',
+    server_stats: serverStats,
   }, null, 2));
-  const ok = inv.ok && doubles === 0 && stats.errors5xx === 0 && stats.delivered === stats.ready;
+  const ok = (inv?.ok ?? true) && maxLoad <= 2 && doubles === 0 && stats.errors5xx === 0 && stats.delivered === stats.ready;
   console.log(ok ? '\nPASS: zero double assignment, zero over-capacity, every READY order delivered' : '\nFAIL: see above');
   process.exit(ok ? 0 : 1);
 }

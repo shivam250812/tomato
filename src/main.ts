@@ -15,6 +15,7 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
     if (stopping) return;
     stopping = true;
     console.log(`[tomato] ${sig}: draining`);
+    setTimeout(() => process.exit(1), 20_000).unref(); // never outlive the platform's kill timeout
     await rt.stop().catch((e) => console.error(e));
     process.exit(0);
   });

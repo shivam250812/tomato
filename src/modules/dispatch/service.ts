@@ -38,13 +38,16 @@ interface Candidate {
   distM: number;
 }
 
-/** Nearest online riders from the Redis GEO index, filtered by last-seen freshness. */
-export async function nearbyOnlineRiders(redis: Redis, lat: number, lng: number, radiusKm: number, count: number): Promise<Candidate[]> {
+/**
+ * Nearest online riders from the Redis GEO index, filtered by last-seen freshness.
+ * `truncated` means COUNT cut the list short: there may be more riders further out in the radius.
+ */
+export async function nearbyOnlineRiders(redis: Redis, lat: number, lng: number, radiusKm: number, count: number): Promise<{ candidates: Candidate[]; truncated: boolean }> {
   const raw = (await redis.call(
     'GEOSEARCH', keys.geo, 'FROMLONLAT', String(lng), String(lat),
     'BYRADIUS', String(radiusKm), 'km', 'ASC', 'COUNT', String(count), 'WITHDIST',
   )) as Array<[string, string]>;
-  if (raw.length === 0) return [];
+  if (raw.length === 0) return { candidates: [], truncated: false };
   const ids = raw.map((r) => r[0]);
   const seen = (await redis.call('ZMSCORE', keys.seen, ...ids)) as Array<string | null>;
   const cutoff = Date.now() - config.riders.offlineAfterSeconds * 1000;
@@ -53,7 +56,7 @@ export async function nearbyOnlineRiders(redis: Redis, lat: number, lng: number,
     const s = seen[i];
     if (s !== null && Number(s) >= cutoff) out.push({ riderId: id, distM: Number(dist) * 1000 });
   });
-  return out;
+  return { candidates: out, truncated: raw.length >= count };
 }
 
 interface OfferCreated {
@@ -67,8 +70,18 @@ interface OfferCreated {
 /**
  * Job handler: try to offer a READY order to the best available rider.
  * Returns {retryInMs} when nobody is available (the job reschedules itself).
+ *
+ * Looks at the nearest few riders first. If all of them are full, looks at 4x as many, until
+ * someone is free or the radius is exhausted, so a crowd of busy riders never hides a free one.
  */
 export async function dispatchOrder(deps: Deps, orderId: string): Promise<JobResult> {
+  for (let count = config.dispatch.candidateCount; ; count *= 4) {
+    const r = await tryDispatch(deps, orderId, count);
+    if (r !== 'widen') return r;
+  }
+}
+
+async function tryDispatch(deps: Deps, orderId: string, count: number): Promise<JobResult | 'widen'> {
   const { db, redis, bus } = deps;
   const snap = await db.query<{ status: string; rider_id: string | null; pickup_lat: number; pickup_lng: number; surge_multiplier: number }>(
     `SELECT status, rider_id, pickup_lat, pickup_lng, surge_multiplier FROM orders WHERE id = $1`,
@@ -77,12 +90,13 @@ export async function dispatchOrder(deps: Deps, orderId: string): Promise<JobRes
   const o0 = snap.rows[0];
   if (!o0 || o0.status !== 'READY' || o0.rider_id) return;
 
-  // Surge: when demand outstrips supply nearby, skip the smallest ring and start wider.
-  const radii = Number(o0.surge_multiplier) >= 1.5 && config.dispatch.radiiKm.length > 1
-    ? config.dispatch.radiiKm.slice(1)
-    : config.dispatch.radiiKm;
-  const maxRadius = Math.max(...radii);
-  const candidates = await nearbyOnlineRiders(redis, o0.pickup_lat, o0.pickup_lng, maxRadius, config.dispatch.candidateCount);
+  // Surge: when demand outstrips supply nearby, pull riders in from beyond the normal radius,
+  // and batch harder (a bigger bonus, not limited to one ring) so fewer riders cover more orders.
+  const surging = Number(o0.surge_multiplier) >= config.dispatch.surgeThreshold;
+  const normalMax = Math.max(...config.dispatch.radiiKm);
+  const radii = surging ? [normalMax * config.dispatch.surgeRadiusFactor] : config.dispatch.radiiKm;
+  const batchBonusM = config.dispatch.batchBonusKm * 1000 * (surging ? config.dispatch.surgeBatchFactor : 1);
+  const { candidates, truncated } = await nearbyOnlineRiders(redis, o0.pickup_lat, o0.pickup_lng, Math.max(...radii), count);
 
   const result = await withTx(db, async (tx) => {
     const { rows } = await tx.query(
@@ -130,7 +144,7 @@ export async function dispatchOrder(deps: Deps, orderId: string): Promise<JobRes
       for (const r of radii) {
         const ring = eligible.filter((c) => c.distM <= r * 1000);
         if (ring.length) {
-          const bonus = config.dispatch.batchBonusKm * 1000;
+          const bonus = batchBonusM;
           ranked = ring
             .map((c) => ({ ...c, batched: batchable.has(c.riderId) }))
             .sort((a, b) => (a.distM - (a.batched ? bonus : 0)) - (b.distM - (b.batched ? bonus : 0)));
@@ -160,6 +174,8 @@ export async function dispatchOrder(deps: Deps, orderId: string): Promise<JobRes
       return { done: false as const, offer: { offerId: offer.id, riderId: c.riderId, expiresAt: offer.expires_at, distanceM: Math.round(c.distM), batched: c.batched } satisfies OfferCreated };
     }
 
+    if (truncated) return { done: false as const, widen: true as const };
+
     note ??= 'ALL_NEARBY_RIDERS_BUSY';
     const firstOrChanged = o.dispatch_note !== note || o.dispatch_attempts % 15 === 0;
     await tx.query(`UPDATE orders SET dispatch_attempts = dispatch_attempts + 1, dispatch_note = $2 WHERE id = $1`, [orderId, note]);
@@ -168,6 +184,7 @@ export async function dispatchOrder(deps: Deps, orderId: string): Promise<JobRes
   });
 
   if (result.done) return;
+  if ('widen' in result) return 'widen';
   if ('offer' in result && result.offer) {
     const of = result.offer;
     await Promise.all([

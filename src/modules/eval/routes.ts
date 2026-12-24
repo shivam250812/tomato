@@ -94,15 +94,4 @@ export const evalRoutes = (deps: Deps): FastifyPluginAsyncZod => async (app) => 
       customers: customers.map((c) => ({ id: c.id, token: signToken({ id: c.id, role: 'customer' }), location: { lat: c.lat, lng: c.lng } })),
     });
   });
-
-  app.post('/api/eval/admin-token', {
-    schema: { tags: ['eval'], security: [], summary: 'Get an admin token (EVAL_HOOKS_ENABLED only)' },
-  }, async (_req, reply) => {
-    if (!config.evalHooksEnabled) return reply.callNotFound();
-    const { rows } = await deps.db.query<{ id: string }>(
-      `INSERT INTO users (role, name, email) VALUES ('admin', 'Eval admin', 'eval-admin@tomato.local')
-       ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name RETURNING id`,
-    );
-    return { id: rows[0].id, token: signToken({ id: rows[0].id, role: 'admin' }) };
-  });
 };

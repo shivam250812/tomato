@@ -130,7 +130,7 @@ Capacity: Postgres `SKIP LOCKED` queues comfortably do thousands of jobs/s; we n
   * *Batching*: a rider already holding an un-picked order from the same restaurant (≤300 m) whose drop-off is
     within 2.5 km of the new drop-off ranks ahead of nearer riders (distance discount), so 2 orders ride one route.
   * *Surge*: demand/supply ratio near the restaurant (open orders vs. free riders within 3 km) sets a
-    `surge_multiplier` (1.0–2.0) on the delivery fee and widens the initial dispatch radius.
+    `surge_multiplier` (1.0–2.0) on the delivery fee and, at 1.5 and above, widens the dispatch radius and doubles the batching bonus.
   * *Rate limiting*: Redis fixed-window per principal and route class, 429 + `Retry-After`.
 * **Invariants endpoint** (`GET /api/admin/invariants`) checks the database for double assignment and
   over-capacity, so the evaluation's "zero double assignment" can be shown live.

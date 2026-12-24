@@ -20,8 +20,8 @@ docker compose up --build                      # http://localhost:3000/docs
 npm ci
 EVAL_HOOKS_ENABLED=true DATABASE_URL=postgres://postgres@localhost:5432/tomato npm start
 
-npm test                                       # 51 tests, needs Postgres + Redis (see test/env.ts)
-ORDERS=300 RIDERS=100 ORDER_WINDOW_S=120 npm run simulate   # load + race simulator
+npm test                                       # 62 tests, needs Postgres + Redis (see test/env.ts)
+ORDERS=300 RIDERS=100 ORDER_WINDOW_S=120 npm run simulate   # load + race simulator (set ADMIN_PASSWORD on server and simulator to also check server invariants)
 BASE_URL=http://localhost:3000 npm run contract   # 33 black-box checks of the brief's contract (real 30 s timeout)
 ```
 
@@ -71,7 +71,7 @@ Dispatch never runs inside an HTTP request. `POST /status READY` only inserts a 
 | POST | `/api/eval/actors` | eval | only when `EVAL_HOOKS_ENABLED=true` |
 | GET | `/api/admin/invariants` · `/stats` · `/delays` · `/riders` | admin | ops + proof of correctness |
 
-Extras: `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`, `GET /api/orders`, `GET /api/orders/:id/timeline`, `GET /api/orders/:id/delay`, `GET /api/restaurants/:id/menu`, `GET /api/riders/:id`, `GET /api/riders/:id/stream` (SSE offers), `POST /api/eval/admin-token`, `GET /demo/track` (map demo).
+Extras: `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`, `GET /api/orders`, `GET /api/orders/:id/timeline`, `GET /api/orders/:id/delay`, `GET /api/restaurants/:id/menu`, `GET /api/riders/:id`, `GET /api/riders/:id/stream` (SSE offers), `GET /demo/track` (map demo).
 
 **Auth.** JWT (HS256) in `Authorization: Bearer`. SSE endpoints also accept `?token=` because `EventSource` can't set headers. Roles: `customer`, `restaurant`, `rider`, `admin`.
 
@@ -86,7 +86,7 @@ Extras: `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`, `
 400 `VALIDATION_ERROR` / `INVALID_JSON`, 401 `UNAUTHORIZED`, 403 `FORBIDDEN`, 404 `*_NOT_FOUND` (also for other people's orders, so ids can't be probed), 409 conflicts, 422 `IDEMPOTENCY_KEY_REUSED`, 429 `RATE_LIMITED`.
 
 **Create-order body.** `{"restaurant_id", "items": [{"menu_item_id", "quantity"} | {"name", "price", "quantity"}], "delivery_location": {"lat","lng"}}`.
-`items` defaults to one menu item and `delivery_location` to the customer's saved location. Common spellings are accepted (`restaurantId`, `item_id`, `qty`, `dropoff`). The server computes `total` = subtotal + delivery fee (× surge).
+`items` defaults to one menu item and `delivery_location` to the customer's saved location. Common spellings are accepted (`restaurantId`, `item_id`, `qty`, `dropoff`). Items are priced from the menu (by id or name). Free-form items with their own price work only while eval hooks are enabled, because test clients don't know the menu. The server computes `total` = subtotal + delivery fee (× surge).
 
 ### State machine
 
@@ -130,6 +130,7 @@ Heartbeat comments every 15 s. Try it in a browser: `/demo/track?order=<id>&toke
 
 1. READY → a `dispatch` job, inserted transactionally. The worker runs `GEOSEARCH` (nearest online riders, filtered by last-seen ≤ 60 s), then in one transaction:
    * `SELECT … FROM orders WHERE id = $1 FOR UPDATE`, then exit if the order already has a rider or a pending offer (so duplicate jobs are harmless)
+   * take the nearest 50 online riders; if all are busy, look at 4× as many until someone is free or the radius is exhausted
    * rank candidates by distance in radius rings 3 → 6 → 10 km (batching bonus, see below)
    * **reserve a slot atomically:** `UPDATE riders SET reserved_count = reserved_count + 1 WHERE id = $1 AND active_count + reserved_count < capacity RETURNING id`. If that fails, try the next candidate.
    * insert the offer (`expires_at = now() + 30 s`) and an `expire_offer` job at `expires_at`.
@@ -169,8 +170,8 @@ The tests fire 15 concurrent accepts of one offer, plus 120 orders flipped READY
 ## Bonus features
 
 * **Batching:** a rider already holding an un-picked order from the same pickup (≤ 300 m) whose drop-off is within 2.5 km of the new one gets a 1.5 km distance bonus. They're offered the second order ahead of a slightly nearer idle rider. Offers carry `batched: true`. Tested.
-* **Surge-aware:** at order creation, demand (open unassigned orders within 3 km) ÷ supply (online riders within 3 km) sets a `surge_multiplier` (1.0–2.0, in 0.25 steps) on the delivery fee. At ≥ 1.5 dispatch skips the smallest radius ring and searches wider immediately.
-* **Rate limiting:** Redis fixed window per principal (falling back to IP) and route class: API 1200/min, location 600/min, support 30/min, auth 60/min. Exceeding it returns `429 RATE_LIMITED` with `Retry-After`. Webhooks, SSE and eval hooks are exempt.
+* **Surge-aware:** at order creation, demand (open unassigned orders within 3 km) ÷ supply (online riders within 3 km) sets a `surge_multiplier` (1.0–2.0, in 0.25 steps) on the delivery fee. At ≥ 1.5 dispatch searches 1.5× beyond the normal maximum radius (10 → 15 km) and doubles the batching bonus, so fewer riders cover more orders.
+* **Rate limiting:** Redis fixed window per principal (falling back to IP) and route class: API 1200/min, location 600/min, support 30/min, auth 60/min, plus 10 login attempts/min per account. Exceeding it returns `429 RATE_LIMITED` with `Retry-After`. Webhooks, SSE and eval hooks are exempt.
 
 ## Results
 
@@ -187,11 +188,11 @@ READY → assigned:    p50 2.7 s   (includes simulated rider reaction time 0.2�
 
 Contract check (`npm run contract`, black-box over HTTP with production timeouts): **33/33 pass**, including the real 30 s offer timeout. A rider that stops pinging shows `online: true` at 55 s and `false` at 64 s.
 
-Tests (`npm test`, 51 tests against real Postgres + Redis with 2 s offers and 3 s offline window): auth/roles/errors, every illegal transition, 20 concurrent same-key orders → 1 order, forged/tampered/stale/future/duplicate webhooks, nearest-rider choice, timeout → next rider, late accept, reject → next rider, capacity 1 with 3 orders, offline rider, batching, 15 concurrent accepts of one offer, the 120-order/40-rider race, SSE events with a shrinking ETA, grounded support answers, and the guardrail catching a hallucinated "delivered".
+Tests (`npm test`, 62 tests against real Postgres + Redis with 2 s offers and 3 s offline window): auth/roles/errors, every illegal transition, 20 concurrent same-key orders → 1 order, forged/tampered/stale/future/duplicate webhooks, nearest-rider choice, timeout → next rider, late accept, reject → next rider, capacity 1 with 3 orders, offline rider, batching, 15 concurrent accepts of one offer, the 120-order/40-rider race, SSE events with a shrinking ETA, grounded support answers, and the guardrail catching a hallucinated "delivered".
 
 ## Deployment
 
-* **Render:** `render.yaml` blueprint (web service from the Dockerfile, Postgres, Key Value/Redis). It sets `EVAL_HOOKS_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, and generates `JWT_SECRET`. Add `ANTHROPIC_API_KEY` to enable the LLM path.
+* **Render:** `render.yaml` blueprint (web service from the Dockerfile, Postgres, Key Value/Redis). It sets `EVAL_HOOKS_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, and generates `JWT_SECRET` and `ADMIN_PASSWORD`. Add `ANTHROPIC_API_KEY` to enable the LLM path.
 * **Anywhere else:** the Docker image + `DATABASE_URL` + `REDIS_URL`. Scale out with `ROLE=api` (stateless, many) and `ROLE=worker` (jobs + sweeper; jobs are claimed with SKIP LOCKED and the sweeper elects a leader with an advisory lock, so several are safe).
 * CI: `.github/workflows/ci.yml` runs typecheck and tests against Postgres + Redis service containers.
 
@@ -200,7 +201,8 @@ Tests (`npm test`, 51 tests against real Postgres + Redis with 2 s offers and 3 
 | Env | Default | |
 |---|---|---|
 | `DATABASE_URL` / `REDIS_URL` | localhost | |
-| `JWT_SECRET` | dev value | **set in production** |
+| `JWT_SECRET` | dev value | **required** when `NODE_ENV=production` (the server refuses to start without it) |
+| `TRUST_PROXY_HOPS` | 0 | reverse proxies in front of the app; `X-Forwarded-For` is ignored at 0 |
 | `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | |
 | `EVAL_HOOKS_ENABLED` | `false` | enables `/api/eval/*` |
 | `ROLE` | `all` | `api` / `worker` to split processes |

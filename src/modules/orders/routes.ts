@@ -3,10 +3,11 @@ import { z } from 'zod';
 import type { Deps } from '../../deps.ts';
 import { authenticate } from '../../lib/auth.ts';
 import { errors } from '../../lib/errors.ts';
-import { IdParams, parseOr400, zLat, zLng } from '../../lib/validate.ts';
+import { IdParams, parseOr400, zLat, zLng, zNum } from '../../lib/validate.ts';
 import { keys } from '../../infra/redis.ts';
 import { createOrder, getOrder, listOrders, orderTimeline, STATUSES, transitionOrder, type Status } from './service.ts';
-import { assertCanView, loadOrder, orderView } from './model.ts';
+import { assertCanView, loadOrder } from './model.ts';
+import type { BusMessage } from '../tracking/bus.ts';
 import { openSse } from '../tracking/sse.ts';
 
 const Point = z.object({ lat: zLat, lng: zLng });
@@ -19,8 +20,8 @@ export const CreateOrderSchema = z.object({
       z.object({
         menu_item_id: z.string().uuid().optional(),
         name: z.string().min(1).max(200).optional(),
-        price: z.coerce.number().min(0).max(10000).optional(),
-        quantity: z.coerce.number().int().min(1).max(50).default(1),
+        price: zNum.pipe(z.number().min(0.01).max(10000)).optional(),
+        quantity: zNum.pipe(z.number().int().min(1).max(50)).default(1),
       }),
     )
     .max(50)
@@ -65,7 +66,7 @@ const CreateOrderDoc = z
     items: z
       .array(z.object({ menu_item_id: z.string().optional(), name: z.string().optional(), price: z.number().optional(), quantity: z.number().int().optional() }))
       .optional()
-      .describe('menu items by id, or free-form {name, price, quantity}. Omitted → one default menu item'),
+      .describe('menu items by id, or by name (menu price applies). Free-form {name, price, quantity} only while eval hooks are on. Omitted → one default menu item'),
     delivery_location: Point.optional().describe("defaults to the customer's saved location"),
     delivery_address: z.string().optional(),
     notes: z.string().optional(),
@@ -143,11 +144,13 @@ export const orderRoutes = (deps: Deps): FastifyPluginAsyncZod => async (app) =>
     const o = await loadOrder(deps.db, req.params.id);
     if (!o) throw errors.notFound('order');
     assertCanView(p, o);
-    const view = await orderView(deps.redis, o);
-    const initial = [{ event: 'snapshot', data: view }];
-    if (view.rider?.location) initial.push({ event: 'location', data: { rider_id: view.rider.id, ...view.rider.location } as any });
-    initial.push({ event: 'eta', data: view.eta as any });
-    await openSse(req, reply, deps.bus, keys.orderChannel(o.id), initial);
+    await openSse(req, reply, deps.bus, keys.orderChannel(o.id), async () => {
+      const view = await getOrder(deps, p, o.id); // re-read: `o` predates the subscription
+      const initial: BusMessage[] = [{ event: 'snapshot', data: view }];
+      if (view.rider?.location) initial.push({ event: 'location', data: { rider_id: view.rider.id, ...view.rider.location } });
+      initial.push({ event: 'eta', data: view.eta });
+      return initial;
+    });
   });
 
   app.get('/api/restaurants/:id/menu', { schema: { tags: ['orders'], summary: "A restaurant's menu", params: IdParams } }, async (req) => {

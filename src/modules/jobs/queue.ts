@@ -70,24 +70,48 @@ export class JobWorker {
 
   async start(): Promise<void> {
     this.running = true;
-    this.listenClient = await this.db.connect();
-    await this.listenClient.query(`LISTEN ${JOBS_CHANNEL}`);
-    this.listenClient.on('notification', () => this.wake());
+    await this.listen();
     const tick = () => {
       if (!this.running) return;
       this.wake();
+      if (!this.listenClient) this.listen().catch(() => {}); // lost it: polling carries on, retry LISTEN
       this.timer = setTimeout(tick, config.worker.pollMs);
     };
     tick();
+  }
+
+  private listening = false;
+  private async listen(): Promise<void> {
+    if (this.listening) return;
+    this.listening = true;
+    try {
+      const client = await this.db.connect();
+      try {
+        await client.query(`LISTEN ${JOBS_CHANNEL}`);
+      } catch (e: any) {
+        client.release(e);
+        throw e;
+      }
+      if (!this.running) return client.release(true);
+      client.on('notification', () => this.wake());
+      client.once('error', (err) => {
+        if (this.listenClient !== client) return;
+        this.listenClient = null;
+        client.release(err);
+      });
+      this.listenClient = client;
+    } finally {
+      this.listening = false;
+    }
   }
 
   async stop(): Promise<void> {
     this.running = false;
     if (this.timer) clearTimeout(this.timer);
     if (this.listenClient) {
-      await this.listenClient.query(`UNLISTEN ${JOBS_CHANNEL}`).catch(() => {});
-      this.listenClient.release();
+      const client = this.listenClient;
       this.listenClient = null;
+      client.release(true); // closing the connection ends the LISTEN
     }
     if (this.inFlight > 0) await new Promise<void>((r) => this.idle.push(r));
   }

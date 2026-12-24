@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { createRuntime, type Runtime } from '../src/runtime.ts';
+import { signToken } from '../src/lib/auth.ts';
 import { signPayload } from '../src/modules/payments/service.ts';
 
 export interface Actor {
@@ -48,8 +49,8 @@ export async function setup(role: 'all' | 'api' = 'all'): Promise<Ctx> {
     }
     return { status: res.statusCode, body, headers: res.headers };
   };
-  const adm = await api('POST', '/api/eval/admin-token');
-  return { rt, app, api, adminToken: adm.body.token };
+  const adm = await rt.deps.db.query<{ id: string }>(`INSERT INTO users (role, name) VALUES ('admin', 'Test admin') RETURNING id`);
+  return { rt, app, api, adminToken: signToken({ id: adm.rows[0].id, role: 'admin' }) };
 }
 
 export async function actors(ctx: Ctx, n: { riders?: number; restaurants?: number; customers?: number; rider_capacity?: number; near?: { lat: number; lng: number } }): Promise<Actors> {

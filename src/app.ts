@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { serializerCompiler, validatorCompiler, jsonSchemaTransform, hasZodFastifySchemaValidationErrors } from 'fastify-type-provider-zod';
 import type { Deps } from './deps.ts';
 import { AppError } from './lib/errors.ts';
+import { config } from './config.ts';
 import { rateLimitHook } from './lib/rateLimit.ts';
 import { authRoutes } from './modules/auth/routes.ts';
 import { orderRoutes } from './modules/orders/routes.ts';
@@ -24,6 +25,8 @@ declare module 'fastify' {
   }
 }
 
+export const redactToken = (url: string) => url.replace(/([?&]token=)[^&]*/gi, '$1[redacted]');
+
 export interface AppOptions {
   flusher?: PositionFlusher | null;
   logger?: boolean;
@@ -31,10 +34,16 @@ export interface AppOptions {
 
 export async function buildApp(deps: Deps, opts: AppOptions = {}): Promise<FastifyInstance> {
   const app = Fastify({
-    logger: opts.logger ? { level: process.env.LOG_LEVEL ?? 'info' } : false,
+    logger: opts.logger
+      ? {
+          level: process.env.LOG_LEVEL ?? 'info',
+          // SSE clients pass their JWT as ?token=; it must not end up in the logs
+          serializers: { req: (r) => ({ method: r.method, url: redactToken(r.url), remoteAddress: r.ip }) },
+        }
+      : false,
     genReqId: (req) => (req.headers['x-request-id'] as string) || randomUUID(),
     bodyLimit: 256 * 1024,
-    trustProxy: true,
+    trustProxy: (_addr: string, hop: number) => hop < config.trustProxyHops,
   });
   app.setValidatorCompiler(validatorCompiler);
   app.setSerializerCompiler(serializerCompiler);
@@ -98,9 +107,12 @@ export async function buildApp(deps: Deps, opts: AppOptions = {}): Promise<Fasti
 
   app.addHook('onRequest', rateLimitHook(deps.redis));
 
-  app.get('/health', { schema: { hide: true } }, async () => {
+  app.addHook('preClose', async () => deps.bus.closeStreams());
+
+  app.get('/health', { schema: { hide: true } }, async (_req, reply) => {
     const [pg, rd] = await Promise.allSettled([deps.db.query('SELECT 1'), deps.redis.ping()]);
-    return { ok: pg.status === 'fulfilled' && rd.status === 'fulfilled', postgres: pg.status, redis: rd.status };
+    const ok = pg.status === 'fulfilled' && rd.status === 'fulfilled';
+    return reply.status(ok ? 200 : 503).send({ ok, postgres: pg.status, redis: rd.status });
   });
 
   const here = path.dirname(fileURLToPath(import.meta.url));

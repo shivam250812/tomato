@@ -62,14 +62,14 @@ Every line of the brief → where it is implemented → how it is verified.
 | G1 Integration tests for dispatch races | `test/dispatch.test.ts` "dispatch under concurrency" | T |
 | G2 Simulator: 200 orders, 100 moving riders | `scripts/simulate.ts` (defaults 200/100) | S: also run at 300/100 in 2 min → PASS |
 | Bonus: batching | distance bonus for a rider carrying a same-pickup order | T |
-| Bonus: surge-aware assignment | demand/supply multiplier on fee + wider first radius | code + README |
+| Bonus: surge-aware assignment | demand/supply multiplier on fee; 1.5× search radius and 2× batching bonus under surge | T |
 | Bonus: rate limiting | Redis fixed window per principal, 429 + `Retry-After` | manual check (429 after the limit) |
 
 ## Engineering
 
 | | |
 |---|---|
-| Tests | 51 integration/unit tests on real Postgres + Redis; CI workflow |
+| Tests | 62 integration/unit tests on real Postgres + Redis; CI workflow |
 | Deployment | Dockerfile, docker-compose, `render.yaml` (deploy is up to you) |
 | Docs | README, `docs/PLAN.md`, this file, OpenAPI at `/docs` |
-| Repo | public GitHub repo created after the brief unlocked (still to do) |
+| Repo | public: https://github.com/shivam250812/tomato |

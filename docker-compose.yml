@@ -9,6 +9,7 @@ services:
       EVAL_HOOKS_ENABLED: "true"
       PAYMENT_WEBHOOK_SECRET: whsec_aiopen_r2_test
       JWT_SECRET: change-me-in-production
+      ADMIN_PASSWORD: local-admin-password
       # ANTHROPIC_API_KEY: set to enable the LLM support path (deterministic fallback otherwise)
     depends_on:
       db: { condition: service_healthy }

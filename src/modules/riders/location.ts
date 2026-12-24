@@ -13,7 +13,7 @@ import { config } from '../../config.ts';
  */
 export async function ingestPing(deps: Deps, flusher: PositionFlusher | null, riderId: string, lat: number, lng: number, ts?: number) {
   const res = await recordPing(deps.redis, riderId, lat, lng, ts);
-  if (!res.accepted) return { accepted: false, reason: 'STALE_PING', online: true };
+  if (!res.accepted) return { accepted: false, reason: 'STALE_PING', online: res.wasOnline };
   flusher?.record(riderId, lat, lng);
 
   if (res.activeOrderIds.length) {
